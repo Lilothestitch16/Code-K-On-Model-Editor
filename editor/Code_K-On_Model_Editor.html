@@ -1,0 +1,2369 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Code K-On! Model Editor</title>
+<meta name="claude:search" content="A browser-based 3D model viewer and editor for reverse-engineered game level packages (.PC, .PSP, .GCN levels with their tin and gfx texture banks). Drop the files in to inspect meshes, skeletons and textures, play character animation clips, move vertices, recolour them, swap textures and materials, then save the game files or export rigged, animated models to glTF, GLB, FBX, DAE, SMD or OBJ. A three-pane tool with an object tree, a framed 3D viewport with a playback bar, and an inspector, similar to a modding editor.">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@500;600;700&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#eef6f7,#121a24);--panel:light-dark(#ffffff,#18222e);--line:light-dark(#c9dfe3,#2a3a49);--ink:light-dark(#1a2433,#e3f1f3);--mute:light-dark(#566577,#93a8b6);--teal:#13a2b5;--teal-ink:light-dark(#0b7584,#4fd0e0);--violet:#7a52d1;--view:#1e1b3f;--sel:light-dark(#dff3f6,#1d3442)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 "IBM Plex Sans",system-ui,sans-serif;overflow:hidden}
+h1,h2,h3,button,.chakra{font-family:"Chakra Petch","IBM Plex Sans",sans-serif}
+button,select,input{font:inherit;color:inherit}
+:focus-visible{outline:2px solid var(--teal);outline-offset:2px}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<style>
+.app{display:grid;grid-template-rows:56px minmax(0,1fr) 30px;height:100dvh}
+header{display:flex;align-items:center;gap:10px;padding:0 14px;border-bottom:1px solid var(--line);background:var(--panel)}
+header h1{font-size:21px;font-weight:700;margin:0 auto 0 0;letter-spacing:.01em;white-space:nowrap;display:flex;align-items:center;gap:10px}
+header h1 svg{flex:none}
+.btn{display:inline-flex;align-items:center;gap:6px;min-height:38px;padding:0 14px;border-radius:10px 3px 10px 3px;border:1.5px solid var(--line);background:var(--panel);cursor:pointer;font-weight:600;font-size:14px;white-space:nowrap}
+.btn:hover{border-color:var(--teal)}
+.btn.primary{background:var(--teal);border-color:var(--teal);color:#fff}
+.btn.primary:hover{background:#0f8d9e}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+.menu{position:relative}
+.menu-list{position:absolute;right:0;top:44px;z-index:20;background:var(--panel);border:1.5px solid var(--line);border-radius:12px 4px 12px 4px;padding:6px;min-width:250px;display:none;box-shadow:0 10px 30px rgb(10 20 40/.25)}
+.menu-list.open{display:block}
+.menu-list button{display:flex;justify-content:space-between;width:100%;min-height:40px;padding:0 10px;border:0;background:none;border-radius:6px;cursor:pointer;text-align:left}
+.menu-list button:hover{background:var(--sel)}
+.menu-list small{color:var(--mute);font-family:"IBM Plex Sans",system-ui,sans-serif;font-weight:400}
+@media(max-width:760px){header .wide{display:none}header h1 span{display:none}}
+</style>
+<div class="app">
+<header>
+  <h1><svg width="30" height="30" viewBox="0 0 30 30" aria-hidden="true"><path d="M15 2 27 9v12l-12 7-12-7V9z" fill="none" stroke="#13a2b5" stroke-width="2.4"/><circle cx="15" cy="15" r="4.5" fill="#7a52d1"/><path d="M15 2v8M27 21l-7-4M3 21l7-4" stroke="#13a2b5" stroke-width="2"/></svg><span>Code K-On! Model Editor</span></h1>
+  <button class="btn" id="undo" title="Undo (Ctrl+Z)" disabled>Undo</button>
+  <button class="btn wide" id="redo" title="Redo (Ctrl+Y)" disabled>Redo</button>
+  <button class="btn" id="open">Open files</button>
+  <input type="file" id="fileIn" multiple hidden>
+  <button class="btn" id="save" disabled>Save game files</button>
+  <div class="menu">
+    <button class="btn primary" id="exportBtn" disabled aria-haspopup="true" aria-expanded="false">Export</button>
+    <div class="menu-list" id="exportMenu" role="menu">
+      <button data-f="glb" role="menuitem">GLB <small>single file, textures inside</small></button>
+      <button data-f="gltf" role="menuitem">glTF <small>.gltf + .bin + PNGs</small></button>
+      <button data-f="fbx" role="menuitem">FBX <small>binary 7.4, textures embedded</small></button>
+      <button data-f="dae" role="menuitem">DAE <small>COLLADA 1.4.1</small></button>
+      <button data-f="smd" role="menuitem">SMD <small>Valve static reference</small></button>
+      <button data-f="obj" role="menuitem">OBJ <small>with MTL</small></button>
+    </div>
+  </div>
+</header>
+
+<style>
+main{display:grid;grid-template-columns:290px minmax(0,1fr) 310px;min-height:0}
+aside{overflow:auto;background:var(--panel);border-right:1px solid var(--line);padding:12px 12px 24px}
+aside.right{border-right:0;border-left:1px solid var(--line)}
+aside h2{font-size:15px;font-weight:600;margin:16px 0 6px;color:var(--teal-ink);display:flex;justify-content:space-between;align-items:baseline}
+aside h2:first-child{margin-top:2px}
+aside h2 small{font-family:"IBM Plex Sans",system-ui,sans-serif;font-weight:400;color:var(--mute);font-size:13px}
+.list{list-style:none;margin:0;padding:0}
+.list li{display:flex;align-items:center;gap:8px;padding:7px 8px;border-radius:8px;cursor:pointer;min-height:40px}
+.list li:hover{background:var(--sel)}
+.list li.on{background:var(--sel);box-shadow:inset 3px 0 0 var(--teal)}
+.list li>span:not(.meta){flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.list .meta{color:var(--mute);font-size:13px;margin-left:auto;white-space:nowrap}
+.list input[type=checkbox]{width:18px;height:18px;accent-color:var(--teal);flex:none}
+.tex-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(70px,1fr));gap:6px}
+.tex-grid button{padding:0;border:1.5px solid var(--line);border-radius:8px 2px 8px 2px;overflow:hidden;background:repeating-conic-gradient(#d5e3e6 0 25%,#fff 0 50%) 0 0/12px 12px;cursor:pointer;aspect-ratio:1;position:relative}
+.tex-grid button.on{border-color:var(--teal);box-shadow:0 0 0 2px var(--teal)}
+.tex-grid canvas{width:100%;height:100%;display:block;object-fit:contain}
+.tex-grid span{position:absolute;left:3px;bottom:2px;font-size:11px;background:rgb(255 255 255/.85);color:#1a2433;padding:0 3px;border-radius:3px}
+.files{font-size:13px;color:var(--mute)}
+.files b{color:var(--ink);font-weight:600}
+.mat-row{display:grid;grid-template-columns:auto minmax(0,1fr);gap:8px;align-items:center;margin:4px 0}
+select,input[type=number],input[type=text]{min-height:36px;border:1.5px solid var(--line);border-radius:6px;background:var(--panel);padding:0 8px;font-size:16px}
+@media(min-width:900px){select,input[type=number],input[type=text]{font-size:14px}}
+</style>
+<main>
+<aside id="left">
+  <h2>Files <small id="platTag"></small></h2>
+  <div class="files" id="files">Nothing loaded yet.</div>
+  <div id="levelPick"></div>
+  <h2>Objects <small id="objCount"></small></h2>
+  <ul class="list" id="objList"></ul>
+  <h2>Materials <small>texture used</small></h2>
+  <div id="matList" class="files">Load a tin file to see materials.</div>
+  <h2>Textures <small id="texCount"></small></h2>
+  <div class="tex-grid" id="texGrid"></div>
+</aside>
+
+<style>
+.stage{position:relative;padding:12px;background:var(--bg);min-height:0;display:flex;flex-direction:column;gap:8px}
+.frame{position:relative;flex:1;min-height:0;background:radial-gradient(120% 90% at 50% 0,#2b2760 0,var(--view) 60%);border:2px solid var(--teal);border-radius:34px 6px 34px 6px;overflow:hidden}
+.frame::before,.frame::after{content:"";position:absolute;width:54px;height:54px;border:3px solid #6fe3f1;pointer-events:none;z-index:2}
+.frame::before{top:10px;right:10px;border-left:0;border-bottom:0;border-radius:0 14px 0 0}
+.frame::after{bottom:10px;left:10px;border-right:0;border-top:0;border-radius:0 0 0 14px}
+.frame canvas{display:block;width:100%;height:100%;touch-action:none}
+.empty[hidden]{display:none}
+.empty{position:absolute;inset:0;display:grid;place-items:center;text-align:center;color:#d8f4f8;padding:24px;z-index:1}
+.empty h2{font-size:clamp(26px,3.4vw,40px);line-height:1.05;margin:0 0 10px;font-weight:700;color:#fff}
+.empty p{max-width:44ch;margin:0 auto 18px;color:#b9d9e2}
+.empty .btn{background:#13a2b5;border-color:#13a2b5;color:#fff;min-height:46px;padding:0 22px;font-size:16px}
+.frame.drag{box-shadow:inset 0 0 0 4px #6fe3f1}
+.tools{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.tools .btn,.tog{min-height:36px}
+.seg{display:inline-flex;border:1.5px solid var(--line);border-radius:10px 3px 10px 3px;overflow:hidden;background:var(--panel)}
+.seg button{border:0;background:none;min-height:36px;padding:0 12px;cursor:pointer;font-weight:600;font-size:14px}
+.seg button[aria-pressed=true]{background:var(--teal);color:#fff}
+.tog{display:inline-flex;align-items:center;gap:6px;min-height:36px;padding:0 10px;border:1.5px solid var(--line);border-radius:8px;background:var(--panel);cursor:pointer;font-size:14px;user-select:none}
+.tog input{accent-color:var(--violet);width:16px;height:16px}
+.anim{display:flex;flex-wrap:wrap;gap:6px;align-items:center;padding:6px 8px;border:1.5px solid var(--line);border-radius:12px 3px 12px 3px;background:var(--panel)}
+.anim[hidden]{display:none}
+.anim select{max-width:260px}
+.anim input[type=range]{flex:1;min-width:120px;accent-color:var(--violet);height:36px}
+.flbl{font-family:"IBM Plex Mono",monospace;font-size:13px;color:var(--mute);min-width:76px;text-align:right}
+.hint{position:absolute;left:18px;top:14px;z-index:2;color:#bfe9f0;font-size:13px;pointer-events:none;max-width:60%}
+</style>
+<section class="stage">
+  <div class="tools" id="tools">
+    <div class="seg" role="group" aria-label="Edit mode">
+      <button id="mObj" aria-pressed="true">Object</button>
+      <button id="mVert" aria-pressed="false">Vertex</button>
+    </div>
+    <label class="tog"><input type="checkbox" id="tTex" checked>Textures</label>
+    <label class="tog"><input type="checkbox" id="tCol">Vertex colours</label>
+    <label class="tog"><input type="checkbox" id="tWire">Wireframe</label>
+    <label class="tog"><input type="checkbox" id="tNrm">Normals</label>
+    <label class="tog"><input type="checkbox" id="tGrid" checked>Grid</label>
+    <label class="tog" id="tSkelWrap" hidden><input type="checkbox" id="tSkel">Skeleton</label>
+    <button class="btn" id="frameBtn" title="Frame all (F)">Frame all</button>
+  </div>
+  <div class="anim" id="animBar" hidden>
+    <button class="btn" id="play" aria-label="Play">Play</button>
+    <select id="clipSel" aria-label="Animation clip"></select>
+    <input type="range" id="scrub" min="0" max="0" value="0" aria-label="Frame">
+    <span id="frameLbl" class="flbl">0 / 0</span>
+    <label class="tog"><select id="speed" aria-label="Speed"><option value="0.25">¼×</option><option value="0.5">½×</option><option value="1" selected>1×</option><option value="2">2×</option></select></label>
+    <label class="tog"><input type="checkbox" id="loop" checked>Loop</label>
+  </div>
+  <div class="frame" id="frame">
+    <div class="hint" id="hint"></div>
+    <canvas id="view"></canvas>
+    <div class="empty" id="empty">
+      <div>
+        <h2>Drop a level to start</h2>
+        <p>Add the level (.PC, .PSP or .GCN) together with its tin and gfx files. Files from all three platforms can be dropped at once; each level is paired with its own textures.</p>
+        <button class="btn" id="open2">Open files</button>
+      </div>
+    </div>
+  </div>
+</section>
+
+<style>
+.insp p{margin:4px 0 10px;color:var(--mute);font-size:14px}
+.kv{display:grid;grid-template-columns:auto minmax(0,1fr);gap:3px 12px;font-size:14px;margin:0 0 10px}
+.kv dt{color:var(--mute)}.kv dd{margin:0;font-family:"IBM Plex Mono",monospace;font-size:13px;overflow-wrap:anywhere}
+.fields{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin-bottom:8px}
+.fields.two{grid-template-columns:repeat(2,minmax(0,1fr))}.fields.four{grid-template-columns:repeat(4,minmax(0,1fr))}
+.fields label{display:flex;flex-direction:column;font-size:12px;color:var(--mute);gap:2px}
+.fields input{width:100%;font-family:"IBM Plex Mono",monospace}
+.row{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0 12px}
+.preview{width:100%;border-radius:12px 3px 12px 3px;border:1.5px solid var(--line);background:repeating-conic-gradient(#d5e3e6 0 25%,#fff 0 50%) 0 0/14px 14px;image-rendering:auto}
+.swatch{width:100%;height:36px;border-radius:6px;border:1.5px solid var(--line);padding:0}
+footer{display:flex;align-items:center;gap:16px;padding:0 14px;border-top:1px solid var(--line);background:var(--panel);font-size:13px;color:var(--mute);white-space:nowrap;overflow:hidden}
+footer #msg{color:var(--ink);overflow:hidden;text-overflow:ellipsis}
+@media(max-width:1100px){main{grid-template-columns:250px minmax(0,1fr) 270px}}
+@media(max-width:860px){body{overflow:auto}.app{height:auto;min-height:100dvh}main{grid-template-columns:1fr}.stage{order:-1;height:70dvh}aside,aside.right{border:0;border-top:1px solid var(--line)}}
+</style>
+<aside class="right insp" id="insp">
+  <h2>Inspector</h2>
+  <p>Select an object, a vertex or a texture to see and edit its data.</p>
+</aside>
+</main>
+<footer><span id="stat">No level</span><span id="msg">Ready.</span></footer>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/three@0.147.0/build/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.147.0/examples/js/controls/OrbitControls.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.147.0/examples/js/controls/TransformControls.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.147.0/examples/js/helpers/VertexNormalsHelper.js"></script>
+<script>
+// Code K-On! core: LZSS, level/tin/gfx parsing with write-back records, texture codecs.
+// Runs in browsers and Node (attached to globalThis.CodeK).
+(function (G) {
+'use strict';
+const PLATFORM = { 3: 'PC', 4: 'GameCube', 6: 'PSP' };
+const WORLD_SCALE = 1 / 256, DYN_SCALE = 1 / 4096;
+
+// ------------------------------------------------------------------ LZSS
+function lzssDecompress(data) {
+  if (data.length < 8) return null;
+  const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  let le = true;
+  if (dv.getUint32(0, true) === data.length - 8) le = true;
+  else if (dv.getUint32(0, false) === data.length - 8) le = false;
+  else return null;
+  const dsize = dv.getUint32(4, le);
+  const out = new Uint8Array(dsize), ring = new Uint8Array(4096);
+  let r = 0xFEE, op = 0, i = 8, flags = 0;
+  const n = data.length;
+  while (i < n && op < dsize) {
+    flags >>= 1;
+    if (!(flags & 0x100)) { flags = data[i++] | 0xFF00; if (i >= n) break; }
+    if (flags & 1) { const c = data[i++]; out[op++] = c; ring[r] = c; r = (r + 1) & 0xFFF; }
+    else {
+      if (i + 1 >= n) break;
+      const b0 = data[i], b1 = data[i + 1]; i += 2;
+      const off = b0 | ((b1 & 0xF0) << 4), len = (b1 & 0x0F) + 3;
+      for (let k = 0; k < len && op < dsize; k++) { const c = ring[(off + k) & 0xFFF]; out[op++] = c; ring[r] = c; r = (r + 1) & 0xFFF; }
+    }
+  }
+  return { data: out, le };
+}
+
+function lzssCompress(src, le) {
+  const N = 4096, F = 18, n = src.length;
+  const out = new Uint8Array(8 + n + Math.ceil(n / 8) + 16);
+  let o = 8;
+  const head = new Int32Array(1 << 16).fill(-1), prev = new Int32Array(n).fill(-1);
+  const hash = p => ((src[p] << 8) ^ (src[p + 1] << 4) ^ src[p + 2]) & 0xFFFF;
+  const insert = p => { if (p + 2 < n) { const h = hash(p); prev[p] = head[h]; head[h] = p; } };
+  let pos = 0;
+  while (pos < n) {
+    const fp = o++; let flag = 0;
+    for (let bit = 0; bit < 8 && pos < n; bit++) {
+      let bestLen = 0, bestOff = 0;
+      if (pos + 2 < n) {
+        let c = head[hash(pos)], tries = 64;
+        const mx = Math.min(F, n - pos);
+        while (c >= 0 && tries-- > 0) {
+          if (pos - c < N - F) {
+            let l = 0; while (l < mx && src[c + l] === src[pos + l]) l++;
+            if (l > bestLen) { bestLen = l; bestOff = c; if (l === F) break; }
+          } else break;
+          c = prev[c];
+        }
+      }
+      let step;
+      if (bestLen > 2) {
+        const ro = (0xFEE + bestOff) & 0xFFF;
+        out[o++] = ro & 0xFF; out[o++] = ((ro >> 4) & 0xF0) | (bestLen - 3); step = bestLen;
+      } else { flag |= 1 << bit; out[o++] = src[pos]; step = 1; }
+      for (let k = 0; k < step; k++) insert(pos + k);
+      pos += step;
+    }
+    out[fp] = flag;
+  }
+  const dv = new DataView(out.buffer);
+  dv.setUint32(0, o - 8, le); dv.setUint32(4, n, le);
+  return out.slice(0, o);
+}
+
+function loadBytes(bytes) {
+  const d = lzssDecompress(bytes);
+  if (d) return { data: d.data, le: d.le, compressed: true };
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  return { data: bytes.slice(), le: dv.getUint32(0, true) < 0x10000, compressed: false };
+}
+
+// ------------------------------------------------------------------ reader
+class Rd {
+  constructor(d, le) { this.d = d; this.le = le; this.v = new DataView(d.buffer, d.byteOffset, d.byteLength); }
+  u16(o) { return this.v.getUint16(o, this.le); } s16(o) { return this.v.getInt16(o, this.le); }
+  u32(o) { return this.v.getUint32(o, this.le); } i32(o) { return this.v.getInt32(o, this.le); }
+  tag(o) { const b = this.d.subarray(o, o + 4); const a = this.le ? [b[3], b[2], b[1], b[0]] : [b[0], b[1], b[2], b[3]]; return String.fromCharCode(...a); }
+}
+const cstr = (d, o, len) => { let s = ''; for (let k = 0; k < len && d[o + k]; k++) s += String.fromCharCode(d[o + k]); return s; };
+const sb = b => b > 127 ? b - 256 : b;
+const KNOWN = ['MWLD', 'STAO', 'SONA', 'DYNO', 'VOX1', 'LIGT', 'ENGD'];
+
+// ------------------------------------------------------------------ mesh
+// Every displayed vertex keeps a list of write-back records: {enc, off}
+function newMesh(name, kind, scale) {
+  return { name, kind, scale, source: '', P: [], UV: [], C: [], N: [], T: [], recs: [], generic: null };
+}
+function addV(m, p, uv, c, n, rec) {
+  m.P.push(p.slice()); m.UV.push(uv.slice()); m.C.push(c.slice()); m.N.push(n ? n.slice() : null); m.recs.push(rec ? [rec] : []);
+  return m.P.length - 1;
+}
+const same = (a, b) => a[0] === b[0] && a[1] === b[1] && a[2] === b[2];
+
+function strip(idx, kick, mat, out, P, ps2) {
+  let start = 0;
+  for (let i = 0; i < idx.length; i++) {
+    if (kick[i]) { if (i === 0 || !kick[i - 1]) start = i; continue; }
+    const k = i - start; if (k < 2) continue;
+    const a = idx[i - 2], b = idx[i - 1], c = idx[i];
+    if (a === b || b === c || a === c) continue;
+    if (same(P[a], P[b]) || same(P[b], P[c]) || same(P[a], P[c])) continue;
+    const even = k % 2 === 0;
+    out.push(even === ps2 ? [b, a, c, mat] : [a, b, c, mat]);
+  }
+}
+
+// ------------------------------------------------------------------ PC VIF
+function unpackSize(cmd, num) {
+  const vn = (cmd >> 2) & 3, vl = cmd & 3;
+  if (vl === 3) return Math.ceil(num * 2 / 4) * 4;
+  const bits = [32, 16, 8][vl];
+  return Math.ceil(num * (vn + 1) * bits / 8 / 4) * 4;
+}
+function vifBatches(R, start, end) {
+  const d = R.d, res = []; let p = start;
+  while (p + 8 <= end) {
+    if (d[p + 3] === 0x60 && d[p + 2] === 1 && (d[p + 1] & 0x80)) {
+      const count = R.v.getUint32(p + 4, true);
+      if (count > 0 && count <= 256) {
+        const b = { offset: p, count, material: p >= 4 ? R.v.getUint32(p - 4, true) : 0, unpacks: [] };
+        let q = p + 8;
+        while (q + 4 <= end) {
+          const imm = d[q] | (d[q + 1] << 8); let num = d[q + 2]; const cmd = d[q + 3];
+          if ((cmd & 0x60) !== 0x60) break;
+          if (!num) num = 256;
+          const sz = unpackSize(cmd & 0xF, num);
+          b.unpacks.push({ cmd, usn: !!(imm & 0x4000), num, off: q + 4, size: sz }); q += 4 + sz;
+        }
+        if (b.unpacks.length) { b.end = q; res.push(b); p = q; continue; }
+      }
+    }
+    p += 4;
+  }
+  return res;
+}
+function vifToMesh(R, b, m) {
+  const d = R.d, v = R.v, n = b.count;
+  const flags = new Array(n).fill(0); let pos = null, uv = null, col = null, nrm = null, v48 = 0;
+  let posOff = -1, uvOff = -1, colOff = -1;
+  for (const u of b.unpacks) {
+    const c = u.cmd & 0xF, o = u.off;
+    if (c === 0xE) {
+      if (v48 === 0) for (let i = 0; i < n; i++) flags[i] = d[o + i * 4 + 3];
+      else if (u.usn) { col = []; colOff = o; for (let i = 0; i < n; i++) col.push([d[o + i * 4], d[o + i * 4 + 1], d[o + i * 4 + 2], d[o + i * 4 + 3]]); }
+      else { nrm = []; for (let i = 0; i < n; i++) nrm.push([sb(d[o + i * 4]) / 127, sb(d[o + i * 4 + 1]) / 127, sb(d[o + i * 4 + 2]) / 127]); }
+      v48++;
+    } else if (c === 0xD) {
+      if (!pos) { pos = []; posOff = o; for (let i = 0; i < n; i++) pos.push([v.getInt16(o + i * 8, true), v.getInt16(o + i * 8 + 2, true), v.getInt16(o + i * 8 + 4, true)]); }
+      else { uv = []; uvOff = o; for (let i = 0; i < n; i++) uv.push([v.getInt16(o + i * 8, true) / 4096, v.getInt16(o + i * 8 + 2, true) / 4096]); }
+    } else if (c === 0x5) {
+      uv = []; for (let i = 0; i < n; i++) uv.push([v.getInt16(o + i * 4, true) / 4096, v.getInt16(o + i * 4 + 2, true) / 4096]);
+    }
+  }
+  if (!pos) return;
+  const idx = [], kick = [];
+  for (let i = 0; i < n; i++) {
+    const cc = col ? col[i] : [128, 128, 128, 128];
+    const rec = { enc: 'vif', pos: posOff + i * 8, uv: uvOff >= 0 ? uvOff + i * 8 : -1, col: colOff >= 0 ? colOff + i * 4 : -1 };
+    idx.push(addV(m, pos[i], uv ? uv[i] : [0, 0], cc.map(x => Math.min(255, x * 2)), nrm ? nrm[i] : null, rec));
+    kick.push(flags[i] & 1);
+  }
+  strip(idx, kick, b.material, m.T, m.P, true);
+}
+
+// ------------------------------------------------------------------ PSP GE
+function geBlocks(R, start, end) {
+  const v = R.v, res = []; let p = start;
+  while (p + 20 <= end) {
+    const size = v.getUint32(p, true), z = v.getUint32(p + 4, true), mat = v.getUint32(p + 8, true), first = v.getUint32(p + 16, true);
+    if (z === 0 && size > 8 && size < 0x100000 && (first >>> 24) === 0x1D && mat < 4096 && p + 16 + size <= R.d.length) {
+      let q = p + 20; const prims = [];
+      while (q + 4 <= p + 16 + size) {
+        const w = v.getUint32(q, true); q += 4;
+        if ((w >>> 24) === 0x04) prims.push([(w >> 16) & 7, w & 0xFFFF]); else if ((w >>> 24) === 0x0B) break;
+      }
+      const total = prims.reduce((s, x) => s + x[1], 0), vbytes = p + 16 + size - q;
+      if (total && vbytes > 0 && vbytes % total === 0) {
+        res.push({ offset: p, material: mat, prims, voff: q, stride: vbytes / total, count: total });
+        p = (p + 16 + size + 3) & ~3; continue;
+      }
+    }
+    p += 4;
+  }
+  return res;
+}
+function geToMesh(R, b, m) {
+  const d = R.d, v = R.v, verts = [];
+  for (let i = 0; i < b.count; i++) {
+    const q = b.voff + i * b.stride;
+    const uv = [(v.getUint16(q, true) - 0x8000) / 4096, (v.getUint16(q + 2, true) - 0x8000) / 4096];
+    const c16 = v.getUint16(q + 4, true);
+    const col = [(c16 & 15) * 17, ((c16 >> 4) & 15) * 17, ((c16 >> 8) & 15) * 17, ((c16 >> 12) & 15) * 17];
+    let n = null, po = q + 6;
+    if (b.stride >= 16) { n = [sb(d[q + 6]) / 127, sb(d[q + 7]) / 127, sb(d[q + 8]) / 127]; po = q + 10; }
+    const p = [v.getInt16(po, true), v.getInt16(po + 2, true), v.getInt16(po + 4, true)];
+    verts.push(addV(m, p, uv, col, n, { enc: 'ge', off: q, pos: po, stride: b.stride }));
+  }
+  let k = 0;
+  for (const [t, cnt] of b.prims) {
+    const idx = verts.slice(k, k + cnt); k += cnt;
+    if (t === 4) strip(idx, new Array(cnt).fill(0), b.material, m.T, m.P, false);
+    else if (t === 3) for (let j = 0; j + 2 < cnt; j += 3) m.T.push([idx[j], idx[j + 1], idx[j + 2], b.material]);
+    else if (t === 5) for (let j = 2; j < cnt; j++) m.T.push([idx[0], idx[j - 1], idx[j], b.material]);
+  }
+}
+
+// ------------------------------------------------------------------ GCN GX
+function gxBlocks(R, start, end) {
+  const d = R.d, res = [];
+  for (let p = Math.max(start, 16); p + 4 <= end; p++) {
+    if (d[p] !== 0x4C || d[p + 1] !== 0x44) continue;
+    const t = String.fromCharCode(d[p + 3], d[p + 2], d[p + 1], d[p]);
+    if (t !== 'MWDL' && t !== 'DYDL' && t !== 'SHDL') continue;
+    const size = R.v.getUint32(p - 16, false) || R.v.getUint32(p - 8, false);
+    res.push({ tag: t, offset: p, material: R.v.getUint32(p - 4, false), dl: p + 16, end: Math.min(end, p + 16 + size) });
+  }
+  for (let i = 0; i + 1 < res.length; i++) res[i].end = Math.min(res[i].end, res[i + 1].offset - 16);
+  return res;
+}
+function gxTry(R, p, end, na, nverts) {
+  const d = R.d, prims = []; let q = p;
+  while (q < end) {
+    const op = d[q]; if (!op) break;
+    const kind = op & 0xF8; if (![0x80, 0x90, 0x98, 0xA0, 0xA8, 0xB0, 0xB8].includes(kind)) return null;
+    if (q + 3 > end) return null;
+    const cnt = (d[q + 1] << 8) | d[q + 2]; q += 3;
+    if (!cnt || q + cnt * na * 2 > end) return null;
+    const idx = [];
+    for (let i = 0; i < cnt; i++) { const x = (d[q + i * na * 2] << 8) | d[q + i * na * 2 + 1]; if (nverts && x >= nverts) return null; idx.push(x); }
+    prims.push([kind, idx]); q += cnt * na * 2;
+  }
+  for (let k = q; k < end; k++) if (d[k]) return null;
+  return prims.length ? prims : null;
+}
+function gxToTris(R, b, nverts, out, P) {
+  for (let na = 1; na <= 8; na++) {
+    const pr = gxTry(R, b.dl, b.end, na, nverts); if (!pr) continue;
+    for (const [kind, idx] of pr) {
+      if (kind === 0x98) for (let j = 2; j < idx.length; j++) {
+        const a = idx[j - 2], bb = idx[j - 1], c = idx[j];
+        if (a === bb || bb === c || a === c || same(P[a], P[bb]) || same(P[bb], P[c]) || same(P[a], P[c])) continue;
+        out.push(j % 2 === 0 ? [a, bb, c, b.material] : [bb, a, c, b.material]);
+      } else if (kind === 0x90) for (let j = 0; j + 2 < idx.length; j += 3) out.push([idx[j], idx[j + 1], idx[j + 2], b.material]);
+      else if (kind === 0xA0) for (let j = 2; j < idx.length; j++) out.push([idx[0], idx[j - 1], idx[j], b.material]);
+      else if (kind === 0x80) for (let j = 0; j + 3 < idx.length; j += 4) { out.push([idx[j], idx[j + 1], idx[j + 2], b.material]); out.push([idx[j], idx[j + 2], idx[j + 3], b.material]); }
+    }
+    return;
+  }
+}
+
+// link render copies to generic copies with identical original position+uv (same object)
+function linkRecords(m, genericRecs) {
+  const key = (p, uv) => p.join(',') + '|' + uv[0].toFixed(5) + ',' + uv[1].toFixed(5);
+  const map = new Map();
+  for (const g of genericRecs) { const k = key(g.p, g.uv); if (!map.has(k)) map.set(k, []); map.get(k).push(g.rec); }
+  for (let i = 0; i < m.P.length; i++) { const l = map.get(key(m.P[i], m.UV[i])); if (l) m.recs[i].push(...l); }
+}
+
+// ------------------------------------------------------------------ MWLD
+function parseMwld(R, o, end, platform) {
+  const nfaces = R.u32(o), nverts = R.u32(o + 4), ngroups = R.u32(o + 12);
+  let p = o + 20; const faces = [];
+  for (let i = 0; i < nfaces; i++) { faces.push([R.u16(p + 4), R.u16(p + 8), R.u16(p + 12), R.u16(p + 16)]); p += 20; }
+  const gen = [];
+  for (let i = 0; i < nverts; i++) {
+    gen.push({ p: [R.s16(p), R.s16(p + 2), R.s16(p + 4)], uv: [R.s16(p + 8) / 4096, R.s16(p + 10) / 4096],
+      c: Array.from(R.d.subarray(p + 12, p + 16)), rec: { enc: 'mwld16', off: p } });
+    p += 16;
+  }
+  const gs = p;
+  const m = newMesh('World_' + (ngroups ? cstr(R.d, p, 32) : 'MWLD'), 'world', WORLD_SCALE);
+  if (nfaces) {
+    m.source = 'generic';
+    for (const g of gen) addV(m, g.p, g.uv, g.c, null, g.rec);
+    for (const f of faces) if (Math.max(f[0], f[1], f[2]) < nverts) m.T.push(f);
+    if (platform === 4) {
+      const tris = [];
+      for (const b of gxBlocks(R, gs, end)) if (b.tag === 'MWDL') gxToTris(R, b, nverts, tris, m.P);
+      if (tris.length) { m.T = tris; m.source = 'gx-dl'; }
+    }
+  } else if (platform === 3) { m.source = 'vif'; for (const b of vifBatches(R, gs, end)) vifToMesh(R, b, m); linkRecords(m, gen); }
+  else if (platform === 6) { m.source = 'ge'; for (const b of geBlocks(R, gs, end)) geToMesh(R, b, m); linkRecords(m, gen); }
+  return m;
+}
+
+// ------------------------------------------------------------------ DYNO
+
+// ------------------------------------------------------------------ skeleton / skinning (see codek/skin.py)
+const SK = (() => {
+  const qmat = (x, y, z, w) => { const l = Math.hypot(x, y, z, w) || 1; x /= l; y /= l; z /= l; w /= l;
+    return [[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)], [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)], [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]]; };
+  const m4 = (R, t) => { R = R || [[1, 0, 0], [0, 1, 0], [0, 0, 1]]; return [R[0][0], R[0][1], R[0][2], t[0], R[1][0], R[1][1], R[1][2], t[1], R[2][0], R[2][1], R[2][2], t[2], 0, 0, 0, 1]; };
+  const mul = (a, b) => { const o = new Array(16); for (let r = 0; r < 4; r++) for (let c = 0; c < 4; c++) { let v = 0; for (let k = 0; k < 4; k++) v += a[r * 4 + k] * b[k * 4 + c]; o[r * 4 + c] = v; } return o; };
+  const apply = (m, p) => [m[0] * p[0] + m[1] * p[1] + m[2] * p[2] + m[3], m[4] * p[0] + m[5] * p[1] + m[6] * p[2] + m[7], m[8] * p[0] + m[9] * p[1] + m[10] * p[2] + m[11]];
+  const rot = (m, v) => [m[0] * v[0] + m[1] * v[1] + m[2] * v[2], m[4] * v[0] + m[5] * v[1] + m[6] * v[2], m[8] * v[0] + m[9] * v[1] + m[10] * v[2]];
+  const rotT = (m, v) => [m[0] * v[0] + m[4] * v[1] + m[8] * v[2], m[1] * v[0] + m[5] * v[1] + m[9] * v[2], m[2] * v[0] + m[6] * v[1] + m[10] * v[2]];
+  const inv = m => { const R = [[m[0], m[4], m[8]], [m[1], m[5], m[9]], [m[2], m[6], m[10]]];
+    return m4(R, [0, 1, 2].map(i => -(R[i][0] * m[3] + R[i][1] * m[7] + R[i][2] * m[11]))); };
+  const R3 = m => [[m[0], m[1], m[2]], [m[4], m[5], m[6]], [m[8], m[9], m[10]]];
+  const matToQuat = m => { const tr = m[0][0] + m[1][1] + m[2][2]; let q;
+    if (tr > 0) { const s = Math.sqrt(tr + 1) * 2; q = [(m[2][1] - m[1][2]) / s, (m[0][2] - m[2][0]) / s, (m[1][0] - m[0][1]) / s, 0.25 * s]; }
+    else if (m[0][0] > m[1][1] && m[0][0] > m[2][2]) { const s = Math.sqrt(1 + m[0][0] - m[1][1] - m[2][2]) * 2; q = [0.25 * s, (m[0][1] + m[1][0]) / s, (m[0][2] + m[2][0]) / s, (m[2][1] - m[1][2]) / s]; }
+    else if (m[1][1] > m[2][2]) { const s = Math.sqrt(1 + m[1][1] - m[0][0] - m[2][2]) * 2; q = [(m[0][1] + m[1][0]) / s, 0.25 * s, (m[1][2] + m[2][1]) / s, (m[0][2] - m[2][0]) / s]; }
+    else { const s = Math.sqrt(1 + m[2][2] - m[0][0] - m[1][1]) * 2; q = [(m[0][2] + m[2][0]) / s, (m[1][2] + m[2][1]) / s, 0.25 * s, (m[1][0] - m[0][1]) / s]; }
+    const l = Math.hypot(...q); return q.map(x => x / l); };
+  function horn(src, dst, prior) {
+    let sc = 0; for (const p of src) sc += p[0] * p[0] + p[1] * p[1] + p[2] * p[2];
+    sc = Math.max(1, Math.sqrt(sc / Math.max(1, src.length))) * 0.5;
+    const S = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
+    src.forEach((a, k) => { const b = dst[k]; for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) S[i][j] += a[i] * b[j]; });
+    for (let a = 0; a < 3; a++) for (let j = 0; j < 3; j++) S[a][j] += sc * sc * prior[j][a];
+    const [[Sxx, Sxy, Sxz], [Syx, Syy, Syz], [Szx, Szy, Szz]] = S;
+    const N = [[Sxx + Syy + Szz, Syz - Szy, Szx - Sxz, Sxy - Syx], [Syz - Szy, Sxx - Syy - Szz, Sxy + Syx, Szx + Sxz],
+      [Szx - Sxz, Sxy + Syx, -Sxx + Syy - Szz, Syz + Szy], [Sxy - Syx, Szx + Sxz, Syz + Szy, -Sxx - Syy + Szz]];
+    const V = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]];
+    for (let it = 0; it < 60; it++) {
+      let off = 0; for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) if (i !== j) off += N[i][j] ** 2;
+      if (off < 1e-18) break;
+      for (let p = 0; p < 3; p++) for (let q = p + 1; q < 4; q++) {
+        if (Math.abs(N[p][q]) < 1e-30) continue;
+        const th = (N[q][q] - N[p][p]) / (2 * N[p][q]), t = (th >= 0 ? 1 : -1) / (Math.abs(th) + Math.sqrt(th * th + 1)), c = 1 / Math.sqrt(t * t + 1), s = t * c;
+        for (let k = 0; k < 4; k++) { const a = N[k][p], b = N[k][q]; N[k][p] = c * a - s * b; N[k][q] = s * a + c * b; }
+        for (let k = 0; k < 4; k++) { const a = N[p][k], b = N[q][k]; N[p][k] = c * a - s * b; N[q][k] = s * a + c * b; }
+        for (let k = 0; k < 4; k++) { const a = V[k][p], b = V[k][q]; V[k][p] = c * a - s * b; V[k][q] = s * a + c * b; }
+      }
+    }
+    let best = 0; for (let i = 1; i < 4; i++) if (N[i][i] > N[best][best]) best = i;
+    return qmat(V[1][best], V[2][best], V[3][best], V[0][best]);
+  }
+  const world = (sk, local) => { const W = []; local.forEach((L, b) => { W[b] = sk.parents[b] < 0 ? L : mul(W[sk.parents[b]], L); }); return W; };
+  const subtree = (sk, b) => { let o = [b]; sk.parents.forEach((p, c) => { if (p === b) o = o.concat(subtree(sk, c)); }); return o; };
+  function sample(keys, f, isRot) {
+    if (!keys.length) return null;
+    if (f <= keys[0][0]) return keys[0].slice(1);
+    if (f >= keys[keys.length - 1][0]) return keys[keys.length - 1].slice(1);
+    for (let i = 0; i + 1 < keys.length; i++) if (keys[i][0] <= f && f <= keys[i + 1][0]) {
+      const t = (f - keys[i][0]) / Math.max(1, keys[i + 1][0] - keys[i][0]), A = keys[i].slice(1); let B = keys[i + 1].slice(1);
+      if (isRot && A.reduce((s, x, k) => s + x * B[k], 0) < 0) B = B.map(x => -x);
+      return A.map((x, k) => x + (B[k] - x) * t);
+    }
+  }
+  function clipLocal(sk, clip, f) {
+    return sk.parents.map((_, b) => {
+      if (clip && b < clip.nb) {
+        const q = sample(clip.rot[b], f, true) || [0, 0, 0, 1], d = sample(clip.pos[b], f, false);
+        const t = d ? d.map(c => c / 4096 * sk.lens[b]) : sk.offs[b];
+        return m4(qmat(-q[0], -q[1], -q[2], q[3]), t);
+      }
+      return m4(null, sk.offs[b]);
+    });
+  }
+  function skinPoint(W, sv) {
+    const [p1, p2, b0, b1, w0, w1] = sv, a = apply(W[b0], p1);
+    if (b1 === 255 || !w1) return a;
+    const b = apply(W[b1], p2), s = w0 + w1 || 1;
+    return [0, 1, 2].map(i => (a[i] * w0 + b[i] * w1) / s);
+  }
+  function solveBind(sk, sv, first) {
+    const nb = sk.parents.length, init = clipLocal(sk, first, 0);
+    const local = init.map((L, b) => m4(R3(L), sk.offs[b]));
+    const pairs = sv.filter(v => v[3] !== 255 && v[5] > 0 && v[2] < nb && v[3] < nb);
+    let W = world(sk, local); const solved = new Set();
+    const fit = (b, pass) => {
+      const p = sk.parents[b], F = p < 0 ? m4(null, sk.offs[b]) : mul(W[p], m4(null, sk.offs[b])), Fi = inv(F), Rc = R3(local[b]);
+      const st = new Set(pass ? subtree(sk, b) : [b]), src = [], dst = [];
+      for (const v of pairs) {
+        const ii = st.has(v[2]), jj = st.has(v[3]); if (ii === jj) continue;
+        const [pi, bi, pj, bj] = ii ? [v[0], v[2], v[1], v[3]] : [v[1], v[3], v[0], v[2]];
+        if (!pass && !solved.has(bj)) continue;
+        const y = apply(Fi, apply(W[bi], pi));
+        src.push([0, 1, 2].map(r => Rc[0][r] * y[0] + Rc[1][r] * y[1] + Rc[2][r] * y[2]));
+        dst.push(apply(Fi, apply(W[bj], pj)));
+      }
+      if (src.length) { local[b] = m4(horn(src, dst, Rc), sk.offs[b]); W = world(sk, local); }
+    };
+    for (let pass = 0; pass < 7; pass++) for (let b = pass ? 1 : 0; b < nb; b++) { fit(b, pass); if (!pass) solved.add(b); }
+    canonicalRoot(sk, local);
+    sk.headFixed = headUpright(sk, local, pairs, b => { W = world(sk, local); fit(b, 1); });
+    sk.tposed = straightenTpose(sk, local);
+    sk.rootFromClip = sk.tposed ? false : clipRoot(sk, local, first, sv);
+    sk.bindLocal = local; sk.bindWorld = world(sk, local);
+  }
+  // shipped bind poses are relaxed: swing upper arm, forearm and hand onto +-X, thigh and shin onto -Y
+  function swing(d, t) {
+    const ax = [d[1] * t[2] - d[2] * t[1], d[2] * t[0] - d[0] * t[2], d[0] * t[1] - d[1] * t[0]], s = Math.hypot(...ax), c = d[0] * t[0] + d[1] * t[1] + d[2] * t[2];
+    if (s < 1e-9) return [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+    const a = Math.atan2(s, c) / 2, k = ax.map(x => x / s * Math.sin(a));
+    return qmat(k[0], k[1], k[2], Math.cos(a));
+  }
+  function tposeChains(sk, W) {
+    const nb = sk.parents.length; if (nb < 16) return null;
+    const pos = W.map(m => [m[3], m[7], m[11]]), ys = pos.map(p => p[1]), ymin = Math.min(...ys), H = (Math.max(...ys) - ymin) || 1;
+    const kids = sk.parents.map((_, b) => sk.parents.map((p, c) => p === b ? c : -1).filter(c => c >= 0));
+    const leaves = sk.parents.map((p, b) => b).filter(b => !kids[b].length && sk.parents[b] >= 0);
+    const chain = (leaf, hand) => {
+      let ext = sk.parents[leaf];
+      if (hand) for (let b = sk.parents[leaf]; b >= 0; b = sk.parents[b]) if (kids[b].length >= 3) { ext = b; break; }
+      const segs = []; let b = sk.parents[ext];
+      while (b >= 0 && kids[b].length === 1 && segs.length < 2) { segs.push(b); b = sk.parents[b]; }
+      return [segs.reverse(), ext];
+    };
+    const legs = [], arms = [];
+    const feet = leaves.slice().sort((a, b) => pos[a][1] - pos[b][1]).filter(b => pos[b][1] - ymin < 0.12 * H);
+    for (const side of [feet.filter(b => pos[b][0] > 0), feet.filter(b => pos[b][0] < 0)]) if (side.length) {
+      const [segs, ext] = chain(side[0], false); if (segs.length === 2) legs.push([segs, ext, [0, -1, 0]]);
+    }
+    for (const sg of [1, -1]) {
+      const cand = leaves.filter(b => sg * pos[b][0] > 0.25 * H && pos[b][1] - ymin > 0.5 * H); if (!cand.length) continue;
+      const leaf = cand.reduce((a, b) => sg * pos[b][0] > sg * pos[a][0] ? b : a);
+      const [segs, ext] = chain(leaf, true); if (segs.length === 2) arms.push([segs, ext, [sg, 0, 0]]);
+    }
+    return legs.length === 2 && arms.length === 2 ? [arms, legs] : null;
+  }
+  function straightenTpose(sk, local) {
+    let W = world(sk, local); const ch = tposeChains(sk, W); if (!ch) return false;
+    const [arms, legs] = ch, jp = b => [W[b][3], W[b][7], W[b][11]];
+    const aim = (b, tip, t) => {
+      const p0 = jp(b), d = [0, 1, 2].map(i => tip[i] - p0[i]), n = Math.hypot(...d); if (n < 1e-6) return;
+      const S = swing(d.map(x => x / n), t), Rw = R3(W[b]);
+      const Rn = [0, 1, 2].map(i => [0, 1, 2].map(j => S[i][0] * Rw[0][j] + S[i][1] * Rw[1][j] + S[i][2] * Rw[2][j]));
+      const p = sk.parents[b], Wn = m4(Rn, p0); local[b] = p < 0 ? Wn : mul(inv(W[p]), Wn); W = world(sk, local);
+    };
+    const firstKid = b => sk.parents.indexOf(b);
+    for (const [segs, , t] of arms.concat(legs)) for (const b of segs) aim(b, jp(firstKid(b)), t);
+    for (const [, ext, t] of arms) {
+      let P = sk.parents.map((p, c) => p === ext ? jp(c) : null).filter(Boolean);
+      if (P.length >= 4) { const m = [0, 1, 2].map(i => P.reduce((s, p) => s + p[i], 0) / P.length);
+        let far = 0; P.forEach((p, i) => { if (Math.hypot(p[0] - m[0], p[1] - m[1], p[2] - m[2]) > Math.hypot(P[far][0] - m[0], P[far][1] - m[1], P[far][2] - m[2])) far = i; }); P.splice(far, 1); }
+      if (P.length) aim(ext, [0, 1, 2].map(i => P.reduce((s, p) => s + p[i], 0) / P.length), t);
+      // palm flat: twist the hand about its length so its most vertical axis is exactly vertical
+      const Rw = R3(W[ext]); let k = -1, bk = -1;
+      for (let c = 0; c < 3; c++) { const along = Math.abs(Rw[0][c] * t[0] + Rw[1][c] * t[1] + Rw[2][c] * t[2]); const sc = along < 0.7 ? Math.abs(Rw[1][c]) : -1; if (sc > bk) { bk = sc; k = c; } }
+      let a = [Rw[0][k], Rw[1][k], Rw[2][k]]; const da = a[0] * t[0] + a[1] * t[1] + a[2] * t[2]; a = a.map((x, i) => x - da * t[i]);
+      const na = Math.hypot(...a);
+      if (na > 1e-6) { const S = swing(a.map(x => x / na), [0, a[1] > 0 ? 1 : -1, 0]);
+        const Rn = [0, 1, 2].map(i => [0, 1, 2].map(j => S[i][0] * Rw[0][j] + S[i][1] * Rw[1][j] + S[i][2] * Rw[2][j]));
+        local[ext] = mul(inv(W[sk.parents[ext]]), m4(Rn, jp(ext))); W = world(sk, local); }
+      // fingers straight along the hand; the thumb (child farthest from the others) kept level
+      const ks = sk.parents.map((p, c) => p === ext ? c : -1).filter(c => c >= 0);
+      if (ks.length >= 3) {
+        const Q = ks.map(jp), mn = [0, 1, 2].map(i => Q.reduce((s_, p) => s_ + p[i], 0) / Q.length);
+        let ti = 0; Q.forEach((p, i) => { if (Math.hypot(p[0] - mn[0], p[1] - mn[1], p[2] - mn[2]) > Math.hypot(Q[ti][0] - mn[0], Q[ti][1] - mn[1], Q[ti][2] - mn[2])) ti = i; });
+        const thumb = ks[ti], kidsOf = b => sk.parents.map((p, c) => p === b ? c : -1).filter(c => c >= 0);
+        for (const k0 of ks) for (let b = k0; kidsOf(b).length === 1; b = kidsOf(b)[0]) {
+          const tip = jp(kidsOf(b)[0]);
+          if (b === thumb) { const d = [tip[0] - jp(b)[0], 0, tip[2] - jp(b)[2]], nn = Math.hypot(...d) || 1; aim(b, jp(b).map((x, i) => x + d[i] / nn), d.map(x => x / nn)); }
+          else aim(b, tip, t);
+        }
+      }
+    }
+    return true;
+  }
+  // heads: upright = pelvis frame tipped back HEAD_TILT degrees about X; seamed heads turn the neck instead
+  const HEAD_TILT = 10;
+  function headUpright(sk, local, pairs, refit) {
+    let W = world(sk, local); const ch = tposeChains(sk, W); if (!ch) return false;
+    const [arms, legs] = ch, pelvis = sk.parents[legs[0][0][0]], clavs = arms.map(a => sk.parents[a[0][0]]), neck = sk.parents[clavs[0]];
+    const heads = sk.parents.map((p, c) => p === neck && !clavs.includes(c) ? c : -1).filter(c => c >= 0); if (!heads.length) return false;
+    const head = heads.reduce((a, b) => W[b][7] > W[a][7] ? b : a);
+    const seamed = pairs.some(v => (v[2] === head && v[3] === neck) || (v[2] === neck && v[3] === head));
+    const an = -HEAD_TILT * Math.PI / 180, Sx = [[1, 0, 0], [0, Math.cos(an), -Math.sin(an)], [0, Math.sin(an), Math.cos(an)]], P0 = R3(W[pelvis]);
+    const Rp = [0, 1, 2].map(i => [0, 1, 2].map(j => Sx[i][0] * P0[0][j] + Sx[i][1] * P0[1][j] + Sx[i][2] * P0[2][j]));
+    const pos = b => [W[b][3], W[b][7], W[b][11]];
+    if (seamed) {
+      const Lh = R3(local[head]), Rn = [0, 1, 2].map(i => [0, 1, 2].map(j => Rp[i][0] * Lh[j][0] + Rp[i][1] * Lh[j][1] + Rp[i][2] * Lh[j][2]));
+      local[neck] = mul(inv(W[sk.parents[neck]]), m4(Rn, pos(neck)));
+      for (const c of clavs) refit(c);
+    } else local[head] = mul(inv(W[neck]), m4(Rp, pos(head)));
+    return true;
+  }
+  // non-humanoids: root rotation of the first clip's first frame, snapped to the nearest axis-aligned rotation
+  const CUBE = (() => { const o = [], P = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+    for (const p of P) for (let m = 0; m < 8; m++) { const R = [[0, 0, 0], [0, 0, 0], [0, 0, 0]]; for (let i = 0; i < 3; i++) R[i][p[i]] = (m >> i) & 1 ? -1 : 1;
+      const det = R[0][0] * (R[1][1] * R[2][2] - R[1][2] * R[2][1]) - R[0][1] * (R[1][0] * R[2][2] - R[1][2] * R[2][0]) + R[0][2] * (R[1][0] * R[2][1] - R[1][1] * R[2][0]);
+      if (det > 0) o.push(R); } return o; })();
+  function clipRoot(sk, local, clip, sv) {
+    if (!clip) return false;
+    const L0 = clipLocal(sk, clip, 0), roots = sk.parents.map((p, b) => b).filter(b => sk.parents[b] < 0);
+    for (const r of roots) { const Rc = R3(L0[r]); let best = null, bs = -9;
+      for (const R of CUBE) { let s = 0; for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) s += R[i][j] * Rc[i][j]; if (s > bs) { bs = s; best = R; } }
+      local[r] = m4(best, sk.offs[r]); }
+    if (sv && sv.length) { const W = world(sk, local); let low = Infinity; for (const v of sv) low = Math.min(low, skinPoint(W, v)[1]);
+      if (low < 0) for (const r of roots) local[r][7] -= low; }
+    return true;
+  }
+  // roots carry no vertices: upright bind orientation, yaw snapped to 90 deg so the feet point down +Z
+  function canonicalRoot(sk, local) {
+    const nb = sk.parents.length, roots = [];
+    for (let b = 0; b < nb; b++) if (sk.parents[b] < 0) { roots.push(b); local[b] = m4(null, sk.offs[b]); }
+    const W = world(sk, local);
+    const leaves = sk.parents.map((p, b) => b).filter(b => sk.parents[b] >= 0 && !sk.parents.includes(b)).sort((a, b) => W[a][7] - W[b][7]).slice(0, 2);
+    let fx = 0, fz = 0;
+    for (const b of leaves) { const p = sk.parents[b]; fx += W[b][3] - W[p][3]; fz += W[b][11] - W[p][11]; }
+    if (Math.abs(fx) + Math.abs(fz) < 1e-6) return;
+    let best = null, bs = -9;
+    for (let k = 0; k < 4; k++) {
+      const a = k * Math.PI / 2, c = Math.cos(a), sn = Math.sin(a), rx = c * fx + sn * fz, rz = -sn * fx + c * fz, score = rz / (Math.hypot(rx, rz) || 1);   // feet toward +Z
+      if (score > bs) { bs = score; best = [[c, 0, sn], [0, 1, 0], [-sn, 0, c]]; }
+    }
+    for (const r of roots) local[r] = m4(best, sk.offs[r]);
+  }
+  return { qmat, m4, mul, apply, rot, rotT, inv, R3, matToQuat, world, clipLocal, skinPoint, solveBind, sample };
+})();
+
+function parseClips(R, start, end, count) {
+  const clips = []; let o = start, first = -1, last = start;
+  for (let i = 0; i < count; i++) {
+    let k = 0;
+    while (o + 44 <= end && !(R.d[o] === 5 && R.u16(o + 2) === 1 && R.d[o + 1] > 0 && R.d[o + 1] < 255) && k < 64) { o += 4; k++; }
+    if (o + 44 > end) break;
+    if (first < 0) first = o;
+    const nb = R.d[o + 1], size = R.u32(o + 4), frames = R.u16(o + 8);
+    const clip = { name: cstr(R.d, o + 12, 32).replace('.ANI', ''), frames, nb, pos: [], rot: [], offset: o };
+    let p = o + 44;
+    for (let b = 0; b < nb; b++) {
+      const nr = R.u16(p), np = R.u16(p + 2); p += 4; const pos = [], rot = [];
+      for (let j = 0; j < np; j++) { pos.push([R.u16(p), R.s16(p + 2), R.s16(p + 4), R.s16(p + 6)]); p += 8; }
+      for (let j = 0; j < nr; j++) { rot.push([R.u16(p), R.s16(p + 4) / 32767, R.s16(p + 6) / 32767, R.s16(p + 8) / 32767, R.s16(p + 10) / 32767]); p += 12; }
+      clip.pos.push(pos); clip.rot.push(rot);
+    }
+    clips.push(clip); o = o + 44 + size; last = o;
+    while ((o - first) % 8 && o < end) o += 4;
+  }
+  clips.end = last;
+  return clips;
+}
+
+function parseDyno(R, o, end, platform) {
+  const d = R.d, count = R.u32(o), nclips = R.u32(o + 4), nslots = R.u32(o + 8); let p = o + 12; const recs = [];
+  for (let i = 0; i < count && p + 0x2BC <= d.length; i++) {
+    let s = '', stop = false;
+    for (let k = 0; k < 8 && !stop; k++) for (let j = 0; j < 2 && !stop; j++) { const c = d[p + 0x1DA + 24 * k + j]; if (!c) stop = true; else s += String.fromCharCode(c); }
+    recs.push({ name: s || 'DYNO', nv: R.u16(p + 0x1C), nf: R.u16(p + 0x1E), nb: d[p + 6], off: p }); p += 0x2BC;
+  }
+  const res = []; let q = p;
+  const generic = (platform === 4 || platform === 6) && recs.length && recs.every(r => r.nv || r.nf);
+  if (generic) {
+    for (const rc of recs) {
+      const m = newMesh(rc.name, 'dynamic', DYN_SCALE); m.source = 'generic'; const fl = [];
+      for (let f = 0; f < rc.nf; f++) { fl.push([R.u16(q + 8), R.u16(q + 10), R.u16(q + 12), R.u16(q + 16)]); q += 20; }
+      const gen = [], sv = [];
+      for (let v = 0; v < rc.nv; v++) {
+        const pos = [R.s16(q), R.s16(q + 2), R.s16(q + 4)]; let col, n;
+        if (platform === 4) { col = Array.from(d.subarray(q + 16, q + 20)); n = [sb(d[q + 20]) / 127, sb(d[q + 21]) / 127, sb(d[q + 22]) / 127]; }
+        else { col = [255, 255, 255, 255]; n = [R.s16(q + 16) / 4096, R.s16(q + 18) / 4096, R.s16(q + 20) / 4096]; }
+        if (!n[0] && !n[1] && !n[2]) n = null;
+        const uv = [R.s16(q + 24) / 4096, R.s16(q + 26) / 4096];
+        const rec = { enc: platform === 4 ? 'dyn32gcn' : 'dyn32psp', off: q, vi: v };
+        sv.push([pos, [R.s16(q + 8), R.s16(q + 10), R.s16(q + 12)], d[q + 28], d[q + 29], d[q + 30], d[q + 31]]);
+        addV(m, pos, uv, col, n, rec); gen.push({ p: pos, uv, rec }); q += 32;
+      }
+      if (rc.nb) {
+        const nb = rc.nb, offs = [];
+        for (let b = 0; b < nb; b++) offs.push([R.s16(q + b * 8), R.s16(q + b * 8 + 2), R.s16(q + b * 8 + 4)]);
+        q += nb * 8;
+        const parents = Array.from(d.subarray(q, q + nb), x => x === 255 ? -1 : x); q += Math.ceil(nb / 8) * 8;
+        m.skin = { parents, offs, lens: offs.map(o_ => Math.hypot(...o_)), sv, clips: [] };
+      }
+      m.generic = fl.filter(f => Math.max(f[0], f[1], f[2]) < rc.nv);
+      m.T = m.generic.slice(); m._gen = gen;
+      res.push(m);
+    }
+    let clips = [];
+    if (nclips) {
+      q += nslots * 2; q = (q + 3) & ~3;
+      clips = parseClips(R, q, end, nclips);
+      if (clips.length) q = clips.end;
+    }
+    for (const m of res) if (m.skin) {
+      const sk = m.skin; sk.clips = clips.filter(c => c.nb === sk.parents.length);
+      SK.solveBind(sk, sk.sv, sk.clips[0]);
+      m.P = sk.sv.map(v => SK.skinPoint(sk.bindWorld, v));
+    }
+    if (platform === 4) {
+      const per = res.map(() => []); let oi = 0;
+      for (const b of gxBlocks(R, q, end)) { if (oi >= res.length) break; if (b.tag === 'SHDL') { oi++; continue; } per[oi].push(b); }
+      res.forEach((m, i) => {
+        if (!per[i].length) return;
+        const tris = [], covered = new Set();
+        for (const b of per[i]) { gxToTris(R, b, m.P.length, tris, m.P); covered.add(b.material); }
+        for (const t of m.generic) if (!covered.has(t[3])) tris.push(t);
+        if (tris.length) { m.T = tris; m.source = 'gx-dl'; }
+      });
+    } else {
+      // PSP: GE render copies are kept in sync with the generic vertices on save
+      const blocks = geBlocks(R, q, end); let bi = 0;
+      for (const m of res) {
+        const mats = new Set(m.generic.map(t => t[3])); const tmp = newMesh('', '', 1);
+        while (bi < blocks.length && mats.has(blocks[bi].material)) geToMesh(R, blocks[bi++], tmp);
+        const key = (p, uv) => p.join(',') + '|' + uv[0].toFixed(5) + ',' + uv[1].toFixed(5);
+        const map = new Map(); tmp.P.forEach((pp, i) => { const k = key(pp, tmp.UV[i]); if (!map.has(k)) map.set(k, []); map.get(k).push(...tmp.recs[i]); });
+        m.P.forEach((pp, i) => { const l = map.get(key(pp, m.UV[i])); if (l) m.recs[i].push(...l); });
+      }
+    }
+  } else if (platform === 3) {
+    const batches = vifBatches(R, q, end), groups = recs.map(() => []); if (!groups.length) groups.push([]);
+    let gi = 0;
+    for (const b of batches) {
+      if (groups[gi].length && gi + 1 < groups.length) {
+        const s0 = groups[gi][groups[gi].length - 1].end;
+        for (let k = s0; k + 4 <= b.offset; k++) if (!d[k] && !d[k + 1] && !d[k + 2] && d[k + 3] === 0x17) { gi++; break; }
+      }
+      groups[gi].push(b);
+    }
+    recs.forEach((rc, i) => { const m = newMesh(rc.name, 'dynamic', DYN_SCALE); m.source = 'vif'; for (const b of groups[i]) vifToMesh(R, b, m); res.push(m); });
+  } else if (platform === 6) {
+    const blocks = geBlocks(R, q, end);
+    recs.forEach((rc, i) => { const m = newMesh(rc.name, 'dynamic', DYN_SCALE); m.source = 'ge'; if (blocks[i]) geToMesh(R, blocks[i], m); res.push(m); });
+  }
+  return res;
+}
+
+// ------------------------------------------------------------------ level
+function parseLevel(bytes) {
+  const L = loadBytes(bytes), R = new Rd(L.data, L.le);
+  const lvl = { data: L.data, le: L.le, version: R.u32(0), platform: R.u32(4), chunks: [], meshes: [] };
+  let o = 12;
+  while (o + 8 <= L.data.length) {
+    const tag = R.tag(o), size = R.u32(o + 4);
+    if (!/^[A-Za-z0-9]{4}$/.test(tag)) break;
+    const start = o + 8; let nxt = start + size;
+    while (nxt + 8 <= L.data.length && !KNOWN.includes(R.tag(nxt))) nxt += 4;
+    const end = Math.min(nxt, L.data.length);
+    lvl.chunks.push({ tag, offset: o, size });
+    if (tag === 'MWLD') lvl.meshes.push(parseMwld(R, start, end, lvl.platform));
+    else if (tag === 'DYNO') lvl.meshes.push(...parseDyno(R, start, end, lvl.platform));
+    else if (tag === 'LIGT') {
+      const n = R.u32(start + 8); lvl.lights = [];
+      for (let i = 0; i < n && start + 12 + i * 8 + 8 <= L.data.length; i++) lvl.lights.push(Array.from(L.data.subarray(start + 12 + i * 8, start + 16 + i * 8)));
+    }
+    if (tag === 'ENGD') break;
+    o = nxt;
+  }
+  const seen = {};
+  for (const m of lvl.meshes) { if (seen[m.name] !== undefined) { seen[m.name]++; m.name += '_' + seen[m.name]; } else seen[m.name] = 0; }
+  lvl.meshes = lvl.meshes.filter(m => m.T.length);
+  for (const m of lvl.meshes) m.space = /^HUD/i.test(m.name) ? 'screen' : 'world';
+  for (const m of lvl.meshes) { computeNormals(m); snapshot(m); }
+  return lvl;
+}
+
+function computeNormals(m) {
+  // right-handed Y-up, clockwise fronts (GX): face normal = -(b-a)x(c-a). Stored per-vertex bytes are not normals.
+  const acc = m.P.map(() => [0, 0, 0]);
+  for (const [a, b, c] of m.T) {
+    const A = m.P[a], B = m.P[b], C = m.P[c];
+    const u = [B[0] - A[0], B[1] - A[1], B[2] - A[2]], v = [C[0] - A[0], C[1] - A[1], C[2] - A[2]];
+    const n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+    for (const k of [a, b, c]) for (let i = 0; i < 3; i++) acc[k][i] -= n[i];
+  }
+  m.N = acc.map(x => { const l = Math.hypot(x[0], x[1], x[2]) || 1; return [x[0] / l, x[1] / l, x[2] / l]; });
+}
+
+function snapshot(m) { m.orig = { P: m.P.map(x => x.slice()), UV: m.UV.map(x => x.slice()), C: m.C.map(x => x.slice()), N: m.N.map(x => x.slice()) }; }
+const neq = (a, b) => a.some((x, i) => Math.abs(x - b[i]) > 1e-9);
+
+// write edited vertices back into the decompressed level buffer (only attributes that changed)
+function writeLevel(lvl) {
+  const d = lvl.data, v = new DataView(d.buffer, d.byteOffset, d.byteLength), le = lvl.le;
+  const clamp16 = x => Math.max(-32768, Math.min(32767, Math.round(x)));
+  for (const m of lvl.meshes) {
+    m.P.forEach((p, i) => {
+      const uv = m.UV[i], c = m.C[i], n = m.N[i], O = m.orig;
+      const dP = neq(p, O.P[i]), dU = neq(uv, O.UV[i]), dC = neq(c, O.C[i]), dN = neq(n, O.N[i]);
+      if (!(dP || dU || dC || dN)) return;
+      for (const r of m.recs[i]) {
+        if (r.enc === 'mwld16') {
+          if (dP) for (let k = 0; k < 3; k++) v.setInt16(r.off + k * 2, clamp16(p[k]), le);
+          if (dU) { v.setInt16(r.off + 8, clamp16(uv[0] * 4096), le); v.setInt16(r.off + 10, clamp16(uv[1] * 4096), le); }
+          if (dC) for (let k = 0; k < 4; k++) d[r.off + 12 + k] = c[k];
+        } else if ((r.enc === 'dyn32gcn' || r.enc === 'dyn32psp') && m.skin) {
+          // skinned: positions live in bone space -> move both stored copies by the bind-space delta
+          const sv = m.skin.sv[r.vi], W = m.skin.bindWorld;
+          if (dP) {
+            const dl = [0, 1, 2].map(k => p[k] - O.P[i][k]);
+            const d0 = SK.rotT(W[sv[2]], dl); sv[0] = sv[0].map((x, k) => x + d0[k]);
+            for (let k = 0; k < 3; k++) v.setInt16(r.off + k * 2, clamp16(sv[0][k]), le);
+            if (sv[3] !== 255) { const d1 = SK.rotT(W[sv[3]], dl); sv[1] = sv[1].map((x, k) => x + d1[k]); for (let k = 0; k < 3; k++) v.setInt16(r.off + 8 + k * 2, clamp16(sv[1][k]), le); }
+          }
+          if (dU) { v.setInt16(r.off + 24, clamp16(uv[0] * 4096), le); v.setInt16(r.off + 26, clamp16(uv[1] * 4096), le); }
+          if (dC && r.enc === 'dyn32gcn') for (let k = 0; k < 4; k++) d[r.off + 16 + k] = c[k];
+          if (dN && r.enc === 'dyn32gcn') { const nl = SK.rotT(W[sv[2]], n); for (let k = 0; k < 3; k++) d[r.off + 20 + k] = clamp16(nl[k] * 127) & 255; }
+        } else if (r.enc === 'dyn32gcn' || r.enc === 'dyn32psp') {
+          if (dP) for (let k = 0; k < 3; k++) v.setInt16(r.off + k * 2, clamp16(p[k]), le);
+          if (dU) { v.setInt16(r.off + 24, clamp16(uv[0] * 4096), le); v.setInt16(r.off + 26, clamp16(uv[1] * 4096), le); }
+          if (r.enc === 'dyn32gcn') {
+            if (dC) for (let k = 0; k < 4; k++) d[r.off + 16 + k] = c[k];
+            if (dN) for (let k = 0; k < 3; k++) d[r.off + 20 + k] = clamp16(n[k] * 127) & 255;
+          } else if (dN) for (let k = 0; k < 3; k++) v.setInt16(r.off + 16 + k * 2, clamp16(n[k] * 4096), le);
+        } else if (r.enc === 'vif') {
+          if (dP) for (let k = 0; k < 3; k++) v.setInt16(r.pos + k * 2, clamp16(p[k]), true);
+          if (dU && r.uv >= 0) { v.setInt16(r.uv, clamp16(uv[0] * 4096), true); v.setInt16(r.uv + 2, clamp16(uv[1] * 4096), true); }
+          if (dC && r.col >= 0) for (let k = 0; k < 4; k++) d[r.col + k] = Math.round(c[k] / 2);
+        } else if (r.enc === 'ge') {
+          if (dU) {
+            v.setUint16(r.off, Math.max(0, Math.min(65535, Math.round(uv[0] * 4096 + 0x8000))), true);
+            v.setUint16(r.off + 2, Math.max(0, Math.min(65535, Math.round(uv[1] * 4096 + 0x8000))), true);
+          }
+          if (dC) v.setUint16(r.off + 4, (c[0] >> 4) | ((c[1] >> 4) << 4) | ((c[2] >> 4) << 8) | ((c[3] >> 4) << 12), true);
+          if (dP) for (let k = 0; k < 3; k++) v.setInt16(r.pos + k * 2, clamp16(p[k]), true);
+          if (dN && r.stride >= 16) for (let k = 0; k < 3; k++) d[r.off + 6 + k] = clamp16(n[k] * 127) & 255;
+        }
+      }
+    });
+    snapshot(m);
+  }
+  return lzssCompress(d, le);
+}
+
+// ------------------------------------------------------------------ TIN / textures
+function parseTin(bytes) {
+  const L = loadBytes(bytes), R = new Rd(L.data, L.le);
+  const t = { data: L.data, le: L.le, version: R.u32(0), platform: R.u32(4), materials: [], anims: [], textures: [] };
+  const nmat = R.u32(8), nanim = R.u32(12), ntex = R.u32(16); let p = 0x20;
+  for (let i = 0; i < nmat; i++) { t.materials.push({ texture: R.u16(p), flags: R.u16(p + 2), off: p }); p += 8; }
+  for (let i = 0; i < nanim; i++) { t.anims.push({ type: R.u16(p), index: R.u16(p + 2), link: R.u32(p + 12) }); p += 16; }
+  for (let i = 0; i < ntex; i++) { t.textures.push({ index: i, format: R.u32(p), size: R.u32(p + 4), width: R.u32(p + 8), offset: R.u32(p + 12) }); p += 16; }
+  return t;
+}
+function writeTin(tin) {
+  const v = new DataView(tin.data.buffer, tin.data.byteOffset, tin.data.byteLength);
+  for (const m of tin.materials) v.setUint16(m.off, m.texture, tin.le);
+  return lzssCompress(tin.data, tin.le);
+}
+
+const alignP = (pl, n) => pl === 3 ? Math.ceil(n / 128) * 128 : pl === 6 ? Math.ceil(n / 16) * 16 : n;
+function levelSize(pl, base, w, h) {
+  if (pl === 4) return base === 1 ? Math.ceil(w / 8) * 8 * Math.ceil(h / 8) * 8 / 2 : Math.ceil(w / 4) * 4 * Math.ceil(h / 4) * 4 * 4;
+  return w * h * (base === 1 ? 1 : 4);
+}
+function layout(pl, fmt, width, size) {
+  const base = fmt & 0xF, gxAlpha = pl === 4 && !!(fmt & 0x80), chain = gxAlpha ? size / 2 : size;
+  const pal = base === 1 && (pl === 3 || pl === 6) ? 1024 : 0;
+  const wl = Math.round(Math.log2(width)); let best = null;
+  for (let hl = 0; hl < 13; hl++) for (let mips = 1; mips < 13; mips++) {
+    let tot = pal, w = width, h = 1 << hl; const levels = [];
+    for (let m = 0; m < mips; m++) { levels.push([tot, w, h]); tot += alignP(pl, levelSize(pl, base, w, h)); w = Math.max(1, w >> 1); h = Math.max(1, h >> 1); }
+    if (tot === chain) { const score = Math.abs(hl - wl) * 100 + mips; if (!best || score < best.score) best = { score, h: 1 << hl, mips, levels }; }
+  }
+  if (!best) { const lv = Math.max(1, levelSize(pl, base, width, 1)); const h = Math.max(1, Math.floor((chain - pal) / lv)); best = { h, mips: 1, levels: [[pal, width, h]] }; }
+  return { base, gxAlpha, chain, pal, width, height: best.h, mips: best.mips, levels: best.levels };
+}
+const ps2Idx = (x, y, w) => {
+  const block = (y & ~0xF) * w + (x & ~0xF) * 2, swap = (((y + 2) >> 2) & 1) * 4;
+  const posy = (((y & ~3) >> 1) + (y & 1)) & 7;
+  return block + posy * w * 2 + ((x + swap) & 7) * 4 + ((y >> 1) & 1) + ((x >> 2) & 2);
+};
+const pspIdx = (xb, y, wb) => ((((y >> 3) * (wb >> 4) + (xb >> 4)) * 8 + (y & 7)) * 16) + (xb & 15);
+const csm1 = i => { const r = i & 31; return (i & ~31) | (r >= 8 && r < 16 ? r + 8 : r >= 16 && r < 24 ? r - 8 : r); };
+function c565(c) { const r = (c >> 11) & 31, g = (c >> 5) & 63, b = c & 31; return [(r << 3) | (r >> 2), (g << 2) | (g >> 4), (b << 3) | (b >> 2)]; }
+function cmprDecode(s, p, w, h, img) {
+  for (let ty = 0; ty < h; ty += 8) for (let tx = 0; tx < w; tx += 8) for (let sub = 0; sub < 4; sub++) {
+    const sx = tx + (sub & 1) * 4, sy = ty + (sub >> 1) * 4;
+    const c0 = (s[p] << 8) | s[p + 1], c1 = (s[p + 2] << 8) | s[p + 3], bits = ((s[p + 4] << 24) | (s[p + 5] << 16) | (s[p + 6] << 8) | s[p + 7]) >>> 0; p += 8;
+    const a = c565(c0), b = c565(c1);
+    const pal = c0 > c1 ? [[...a, 255], [...b, 255], [0, 1, 2].map(i => ((2 * a[i] + b[i]) / 3) | 0).concat(255), [0, 1, 2].map(i => ((a[i] + 2 * b[i]) / 3) | 0).concat(255)]
+      : [[...a, 255], [...b, 255], [0, 1, 2].map(i => ((a[i] + b[i]) / 2) | 0).concat(255), [0, 0, 0, 0]];
+    for (let k = 0; k < 16; k++) {
+      const X = sx + (k & 3), Y = sy + (k >> 2); if (X >= w || Y >= h) continue;
+      const c = pal[(bits >>> (30 - 2 * k)) & 3], q = (Y * w + X) * 4;
+      img[q] = c[0]; img[q + 1] = c[1]; img[q + 2] = c[2]; img[q + 3] = c[3];
+    }
+  }
+}
+function decodeTexture(pl, tex, gfx) {
+  const L = layout(pl, tex.format, tex.width, tex.size), [o0, W, H] = L.levels[0];
+  const g = gfx.subarray(tex.offset, tex.offset + tex.size), img = new Uint8ClampedArray(W * H * 4);
+  if (pl === 4) {
+    if (L.base === 1) {
+      cmprDecode(g, o0, W, H, img);
+      if (L.gxAlpha) { const a = new Uint8ClampedArray(W * H * 4); cmprDecode(g, L.chain + o0, W, H, a); for (let i = 0; i < W * H; i++) img[i * 4 + 3] = a[i * 4 + 1]; }
+    } else {
+      let p = o0;
+      for (let ty = 0; ty < H; ty += 4) for (let tx = 0; tx < W; tx += 4) {
+        for (let i = 0; i < 16; i++) { const X = tx + (i & 3), Y = ty + (i >> 2); if (X >= W || Y >= H) continue; const q = (Y * W + X) * 4;
+          img[q] = g[p + 2 * i + 1]; img[q + 1] = g[p + 32 + 2 * i]; img[q + 2] = g[p + 33 + 2 * i]; img[q + 3] = g[p + 2 * i]; }
+        p += 64;
+      }
+    }
+    return { rgba: img, width: W, height: H, layout: L };
+  }
+  if (L.base === 1) {
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+      const src = pl === 3 ? ps2Idx(x, y, W) : pspIdx(x, y, W);
+      let ci = g[o0 + src]; if (pl === 3) ci = csm1(ci);
+      img.set(g.subarray(ci * 4, ci * 4 + 4), (y * W + x) * 4);
+    }
+  } else {
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+      const src = pl === 6 ? pspIdx(x * 4, y, W * 4) : (y * W + x) * 4;
+      img.set(g.subarray(o0 + src, o0 + src + 4), (y * W + x) * 4);
+    }
+  }
+  if (pl === 3) for (let i = 3; i < img.length; i += 4) img[i] = Math.min(255, img[i] * 2);
+  return { rgba: img, width: W, height: H, layout: L };
+}
+
+// ---- encoders (for texture replacement)
+function downsample(src, w, h) {
+  const nw = Math.max(1, w >> 1), nh = Math.max(1, h >> 1), o = new Uint8ClampedArray(nw * nh * 4);
+  for (let y = 0; y < nh; y++) for (let x = 0; x < nw; x++) for (let c = 0; c < 4; c++) {
+    let s = 0; for (let dy = 0; dy < 2; dy++) for (let dx = 0; dx < 2; dx++) s += src[(Math.min(h - 1, y * 2 + dy) * w + Math.min(w - 1, x * 2 + dx)) * 4 + c];
+    o[(y * nw + x) * 4 + c] = s >> 2;
+  }
+  return o;
+}
+function medianCut(rgba, k) {
+  const n = rgba.length / 4, px = [];
+  const step = Math.max(1, Math.floor(n / 65536));
+  for (let i = 0; i < n; i += step) px.push([rgba[i * 4], rgba[i * 4 + 1], rgba[i * 4 + 2], rgba[i * 4 + 3]]);
+  let boxes = [px];
+  while (boxes.length < k) {
+    let bi = -1, bc = 0, br = -1;
+    boxes.forEach((b, i) => { if (b.length < 2) return; for (let c = 0; c < 4; c++) { let mn = 255, mx = 0; for (const p of b) { if (p[c] < mn) mn = p[c]; if (p[c] > mx) mx = p[c]; } if (mx - mn > br) { br = mx - mn; bi = i; bc = c; } } });
+    if (bi < 0 || br <= 0) break;
+    const b = boxes[bi].sort((x, y) => x[bc] - y[bc]), mid = b.length >> 1;
+    boxes.splice(bi, 1, b.slice(0, mid), b.slice(mid));
+  }
+  const pal = boxes.map(b => { const s = [0, 0, 0, 0]; for (const p of b) for (let c = 0; c < 4; c++) s[c] += p[c]; return s.map(x => Math.round(x / b.length)); });
+  while (pal.length < k) pal.push([0, 0, 0, 0]);
+  return pal;
+}
+function nearestIdx(pal, cache, r, g, b, a) {
+  const key = (r << 24 | g << 16 | b << 8 | a) >>> 0; let v = cache.get(key);
+  if (v !== undefined) return v;
+  let best = 0, bd = 1e9;
+  for (let i = 0; i < pal.length; i++) { const p = pal[i]; const d = (p[0] - r) ** 2 + (p[1] - g) ** 2 + (p[2] - b) ** 2 + (p[3] - a) ** 2; if (d < bd) { bd = d; best = i; } }
+  cache.set(key, best); return best;
+}
+function dxt1Block(px) {
+  const op = px.filter(p => p[3] >= 128);
+  const to565 = c => ((c[0] >> 3) << 11) | ((c[1] >> 2) << 5) | (c[2] >> 3);
+  if (!op.length) return [0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF];
+  const lum = c => c[0] * 3 + c[1] * 6 + c[2];
+  let lo = op[0], hi = op[0]; for (const p of op) { if (lum(p) < lum(lo)) lo = p; if (lum(p) > lum(hi)) hi = p; }
+  let c0 = to565(hi), c1 = to565(lo); const alpha = op.length < 16;
+  if (alpha) { if (c0 > c1) [c0, c1] = [c1, c0]; }
+  else { if (c0 < c1) [c0, c1] = [c1, c0]; if (c0 === c1) { if (c1 > 0) c1--; else c0++; } }
+  const a = c565(c0), b = c565(c1);
+  const pal = c0 > c1 ? [a, b, [0, 1, 2].map(i => ((2 * a[i] + b[i]) / 3) | 0), [0, 1, 2].map(i => ((a[i] + 2 * b[i]) / 3) | 0)] : [a, b, [0, 1, 2].map(i => ((a[i] + b[i]) / 2) | 0)];
+  let bits = 0;
+  px.forEach((p, k) => {
+    let idx;
+    if (alpha && p[3] < 128) idx = 3;
+    else { let bd = 1e9; idx = 0; pal.forEach((q, j) => { const d = (q[0] - p[0]) ** 2 + (q[1] - p[1]) ** 2 + (q[2] - p[2]) ** 2; if (d < bd) { bd = d; idx = j; } }); }
+    bits = (bits | (idx << (30 - 2 * k))) >>> 0;
+  });
+  return [c0 >> 8, c0 & 255, c1 >> 8, c1 & 255, bits >>> 24, (bits >> 16) & 255, (bits >> 8) & 255, bits & 255];
+}
+function cmprEncode(img, w, h, out, p) {
+  for (let ty = 0; ty < h; ty += 8) for (let tx = 0; tx < w; tx += 8) for (let sub = 0; sub < 4; sub++) {
+    const sx = tx + (sub & 1) * 4, sy = ty + (sub >> 1) * 4, px = [];
+    for (let k = 0; k < 16; k++) { const X = Math.min(w - 1, sx + (k & 3)), Y = Math.min(h - 1, sy + (k >> 2)), q = (Y * w + X) * 4; px.push([img[q], img[q + 1], img[q + 2], img[q + 3]]); }
+    out.set(dxt1Block(px), p); p += 8;
+  }
+}
+// rgba must be exactly layout.width x layout.height
+function encodeTexture(pl, tex, rgba) {
+  const L = layout(pl, tex.format, tex.width, tex.size), out = new Uint8Array(tex.size);
+  const levels = []; let cur = rgba, w = L.width, h = L.height;
+  for (let i = 0; i < L.mips; i++) { levels.push([cur, w, h]); cur = downsample(cur, w, h); w = Math.max(1, w >> 1); h = Math.max(1, h >> 1); }
+  if (pl === 4) {
+    L.levels.forEach(([o, lw, lh], i) => {
+      const img = levels[i][0];
+      if (L.base === 1) {
+        cmprEncode(img, lw, lh, out, o);
+        if (L.gxAlpha) { const a = new Uint8ClampedArray(img.length); for (let k = 0; k < img.length; k += 4) { a[k] = a[k + 1] = a[k + 2] = img[k + 3]; a[k + 3] = 255; } cmprEncode(a, lw, lh, out, L.chain + o); }
+      } else {
+        let p = o;
+        for (let ty = 0; ty < lh; ty += 4) for (let tx = 0; tx < lw; tx += 4) {
+          for (let k = 0; k < 16; k++) { const X = Math.min(lw - 1, tx + (k & 3)), Y = Math.min(lh - 1, ty + (k >> 2)), q = (Y * lw + X) * 4;
+            out[p + 2 * k] = img[q + 3]; out[p + 2 * k + 1] = img[q]; out[p + 32 + 2 * k] = img[q + 1]; out[p + 33 + 2 * k] = img[q + 2]; }
+          p += 64;
+        }
+      }
+    });
+    return out;
+  }
+  const amap = pl === 3 ? (a => (a + 1) >> 1) : (a => a);
+  if (L.base === 1) {
+    const pal = medianCut(rgba, 256), cache = new Map();
+    for (let i = 0; i < 256; i++) { const slot = pl === 3 ? csm1(i) : i; out.set([pal[i][0], pal[i][1], pal[i][2], amap(pal[i][3])], slot * 4); }
+    L.levels.forEach(([o, lw, lh], li) => {
+      const img = levels[li][0];
+      for (let y = 0; y < lh; y++) for (let x = 0; x < lw; x++) {
+        const q = (y * lw + x) * 4, ci = nearestIdx(pal, cache, img[q], img[q + 1], img[q + 2], img[q + 3]);
+        const dst = pl === 3 ? ps2Idx(x, y, lw) : pspIdx(x, y, lw);
+        if (o + dst < out.length) out[o + dst] = ci;
+      }
+    });
+  } else {
+    L.levels.forEach(([o, lw, lh], li) => {
+      const img = levels[li][0];
+      for (let y = 0; y < lh; y++) for (let x = 0; x < lw; x++) {
+        const q = (y * lw + x) * 4, dst = pl === 6 ? pspIdx(x * 4, y, lw * 4) : (y * lw + x) * 4;
+        if (o + dst + 4 <= out.length) out.set([img[q], img[q + 1], img[q + 2], amap(img[q + 3])], o + dst);
+      }
+    });
+  }
+  return out;
+}
+
+function parseGfx(bytes, tin) {
+  const L = loadBytes(bytes);
+  const textures = tin.textures.map(t => Object.assign({ name: 'tex' + String(t.index).padStart(2, '0') }, t, decodeTexture(tin.platform, t, L.data)));
+  return { data: L.data, le: L.le, textures };
+}
+function writeGfx(gfx, tin) {
+  for (const t of gfx.textures) if (t.dirty) { gfx.data.set(encodeTexture(tin.platform, t, t.rgba), t.offset); t.dirty = false; }
+  return lzssCompress(gfx.data, gfx.le);
+}
+
+function parseCp2(bytes) {
+  const L = loadBytes(bytes), R = new Rd(L.data, L.le);
+  return { name: cstr(L.data, 0x28, 32), version: R.u32(0), value: R.v.getFloat32(0x5C, L.le) };
+}
+
+// classify a file by content
+function sniff(name, bytes) {
+  const lower = name.toLowerCase();
+  if (bytes.length > 0x54 && bytes[0] === 70 && bytes[1] === 77 && bytes[2] === 68 && bytes[3] === 88) return 'fmdx';
+  if (lower.endsWith('.cp2')) return 'cp2';
+  try {
+    const L = loadBytes(bytes);
+    if (L.data.length > 16) {
+      const t = String.fromCharCode(...L.data.subarray(12, 16));
+      if (t === 'DLWM' || t === 'MWLD') return 'level';
+    }
+    if (/tin\.pc$/.test(lower)) return 'tin';
+    if (/gfx\.pc$/.test(lower)) return 'gfx';
+  } catch (e) { }
+  return 'unknown';
+}
+
+// ------------------------------------------------------------------ Sega Ninja (PSP) FMDX character packs
+// See codek/ninja.py for the layout. Positions are bind-space floats, so edits write straight back.
+const NJ = (() => {
+  const td = new TextDecoder('latin1');
+  const str = (d, o) => { let e = o; while (e < d.length && d[e]) e++; return td.decode(d.subarray(o, e)); };
+  function entries(d) {
+    const v = new DataView(d.buffer, d.byteOffset, d.byteLength), n = v.getUint32(8, true), out = [];
+    for (let i = 0; i < n; i++) { const b = 0x54 + i * 0x90, path = str(d, b), off = v.getUint32(b + 0x80, true), size = v.getUint32(b + 0x84, true);
+      out.push({ path, name: path.split('/').pop(), offset: off, size, dir: path.slice(0, path.lastIndexOf('/')) }); }
+    return out;
+  }
+  function nfile(d, off) {      // view of one Ninja file inside the pack; p() = absolute offset of a data pointer
+    const v = new DataView(d.buffer, d.byteOffset, d.byteLength), base = off + v.getUint32(off + 0x0C, true), ch = {};
+    let o = off; while (o + 8 <= d.length) { const t = td.decode(d.subarray(o, o + 4)); ch[t] = o; if (t === 'NEND') break; o += 8 + v.getUint32(o + 4, true); }
+    const u32 = p => v.getUint32(base + p, true);
+    return { v, base, ch, u32, s16: p => v.getInt16(base + p, true), u16: p => v.getUint16(base + p, true), u8: p => d[base + p],
+      f32: p => v.getFloat32(base + p, true), str: p => str(d, base + p), chunk: t => u32(ch[t] + 8 - base) };
+  }
+  const col565 = c => [(c & 31) * 255 / 31 | 0, ((c >> 5) & 63) * 255 / 63 | 0, ((c >> 11) & 31) * 255 / 31 | 0, 255];
+  function uvrInfo(d, off, size) {
+    let o = off; while (o + 4 < off + size && !(d[o] === 85 && d[o + 1] === 86 && d[o + 2] === 82 && d[o + 3] === 84)) o++;
+    const v = new DataView(d.buffer, d.byteOffset, d.byteLength), pf = d[o + 8], df = d[o + 9], w = v.getUint16(o + 12, true), h = v.getUint16(o + 14, true);
+    const bits = (df & 15) === 6 ? 4 : 8;
+    return { o, pf, df, w, h, bits, n: 1 << bits, pal: o + 16, data: o + 16 + (pf === 3 ? 4 : 2) * (1 << bits), swz: !!(df & 0x80) };
+  }
+  function swizzle(src, w, h, bits, un) {
+    const rowb = w * bits / 8; if (rowb < 16) return src;
+    const out = new Uint8Array(src.length); let i = 0;
+    for (let by = 0; by < h; by += 8) for (let bx = 0; bx < rowb; bx += 16) for (let y = 0; y < 8; y++) {
+      const o = (by + y) * rowb + bx; if (by + y < h) { if (un) out.set(src.subarray(i, i + 16), o); else out.set(src.subarray(o, o + 16), i); } i += 16; }
+    return out;
+  }
+  function decodeUvr(d, off, size) {
+    const I = uvrInfo(d, off, size), v = new DataView(d.buffer, d.byteOffset, d.byteLength), pal = [];
+    for (let i = 0; i < I.n; i++) {
+      if (I.pf === 3) { pal.push(Array.from(d.subarray(I.pal + 4 * i, I.pal + 4 * i + 4))); continue; }
+      const c = v.getUint16(I.pal + 2 * i, true);
+      pal.push(I.pf === 0 ? [(c & 31) * 255 / 31 | 0, ((c >> 5) & 31) * 255 / 31 | 0, ((c >> 10) & 31) * 255 / 31 | 0, c & 0x8000 ? 255 : 0]
+        : I.pf === 2 ? [(c & 15) * 17, ((c >> 4) & 15) * 17, ((c >> 8) & 15) * 17, ((c >> 12) & 15) * 17] : col565(c));
+    }
+    let data = d.slice(I.data, I.data + I.w * I.h * I.bits / 8); if (I.swz) data = swizzle(data, I.w, I.h, I.bits, true);
+    const rgba = new Uint8ClampedArray(I.w * I.h * 4);
+    for (let i = 0; i < I.w * I.h; i++) { const k = I.bits === 4 ? (data[i >> 1] >> ((i & 1) * 4)) & 15 : data[i]; rgba.set(pal[k], i * 4); }
+    return { rgba, width: I.w, height: I.h, info: I };
+  }
+  // median-cut palette in the texture's own colour count, written back in its own format
+  function encodeUvr(d, off, size, rgba) {
+    const I = uvrInfo(d, off, size), N = I.w * I.h, v = new DataView(d.buffer, d.byteOffset, d.byteLength);
+    const px = [], uniq = new Map();
+    for (let i = 0; i < N; i++) { const p = [rgba[i * 4], rgba[i * 4 + 1], rgba[i * 4 + 2], rgba[i * 4 + 3]]; px.push(p);
+      const key = (p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]) >>> 0, u = uniq.get(key); if (u) u.n++; else uniq.set(key, { c: p, n: 1 }); }
+    let pal;
+    if (uniq.size <= I.n) pal = [...uniq.values()].map(u => u.c);        // few colours: keep them exactly
+    else {
+      let boxes = [[...uniq.values()]];
+      while (boxes.length < I.n) {
+        let bi = -1, br = 0, bc = 0;
+        boxes.forEach((b, k) => { if (b.length < 2) return; for (let c = 0; c < 4; c++) { let lo = 255, hi = 0; for (const u of b) { lo = Math.min(lo, u.c[c]); hi = Math.max(hi, u.c[c]); } if (hi - lo > br) { br = hi - lo; bi = k; bc = c; } } });
+        if (bi < 0) break;
+        const b = boxes[bi].sort((x, y) => x.c[bc] - y.c[bc]), tot = b.reduce((s_, u) => s_ + u.n, 0);
+        let acc = 0, m = 1; for (; m < b.length - 1; m++) { acc += b[m - 1].n; if (acc >= tot / 2) break; }
+        boxes.splice(bi, 1, b.slice(0, m), b.slice(m));
+      }
+      pal = boxes.map(b => { const t = b.reduce((s_, u) => s_ + u.n, 0); return [0, 1, 2, 3].map(c => Math.round(b.reduce((s_, u) => s_ + u.c[c] * u.n, 0) / t)); });
+    }
+    while (pal.length < I.n) pal.push([0, 0, 0, 255]);
+    const enc = p => I.pf === 0 ? ((p[0] * 31 / 255 + .5) | 0) | (((p[1] * 31 / 255 + .5) | 0) << 5) | (((p[2] * 31 / 255 + .5) | 0) << 10) | (p[3] >= 128 ? 0x8000 : 0)
+      : I.pf === 2 ? ((p[0] / 17 + .5) | 0) | (((p[1] / 17 + .5) | 0) << 4) | (((p[2] / 17 + .5) | 0) << 8) | (((p[3] / 17 + .5) | 0) << 12)
+      : ((p[0] * 31 / 255 + .5) | 0) | (((p[1] * 63 / 255 + .5) | 0) << 5) | (((p[2] * 31 / 255 + .5) | 0) << 11);
+    pal.forEach((p, i) => { if (I.pf === 3) d.set(p, I.pal + 4 * i); else v.setUint16(I.pal + 2 * i, enc(p), true); });
+    const dec = pal.map(p => I.pf === 3 ? p : I.pf === 0 ? [p[0], p[1], p[2], p[3] >= 128 ? 255 : 0] : I.pf === 2 ? p : col565(enc(p)));
+    const idx = new Uint8Array(I.w * I.h * I.bits / 8), cache = new Map();
+    for (let i = 0; i < N; i++) {
+      const p = px[i], key = (p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]) >>> 0;
+      let k = cache.get(key);
+      if (k === undefined) { let bd = 1e9; k = 0; dec.forEach((q, j) => { const dd = (p[0] - q[0]) ** 2 + (p[1] - q[1]) ** 2 + (p[2] - q[2]) ** 2 + (p[3] - q[3]) ** 2; if (dd < bd) { bd = dd; k = j; } }); cache.set(key, k); }
+      if (I.bits === 4) idx[i >> 1] |= k << ((i & 1) * 4); else idx[i] = k;
+    }
+    d.set(I.swz ? swizzle(idx, I.w, I.h, I.bits, false) : idx, I.data);
+  }
+  function una(d, off) {
+    const f = nfile(d, off), h = f.chunk('NUNN'), n = f.u32(h + 4), p = f.u32(h + 8), out = [];
+    for (let i = 0; i < n; i++) out[f.u32(p + 8 * i)] = f.str(f.u32(p + 8 * i + 4));
+    return Array.from({ length: n }, (_, i) => out[i] || 'node' + String(i).padStart(2, '0'));
+  }
+  const rowToCol = m => [m[0], m[4], m[8], m[12], m[1], m[5], m[9], m[13], m[2], m[6], m[10], m[14], 0, 0, 0, 1];
+  function uno(d, off, name, names) {
+    const f = nfile(d, off), tl = f.chunk('NUTL'), tex = [];
+    for (let i = 0; i < f.u32(tl); i++) tex.push(f.str(f.u32(f.u32(tl + 4) + 20 * i + 4)));
+    const ob = f.chunk('NUOB'), H = Array.from({ length: 13 }, (_, k) => f.u32(ob + 16 + 4 * k));
+    const [nmat, pmat, nvl, pvl, , , nnode, , pnode, , nsub, psub] = H;
+    const parents = [], bindWorld = [], mtx = {}, nm = [];
+    for (let i = 0; i < nnode; i++) {
+      const p = pnode + 0x90 * i, mi = f.s16(p + 4), par = f.s16(p + 6);
+      if (mi >= 0 && mtx[mi] === undefined) mtx[mi] = i;
+      parents.push(par >= 0 && par < nnode ? par : -1); nm.push(names && names[i] ? names[i] : 'node' + String(i).padStart(2, '0'));
+      bindWorld.push(SK.inv(rowToCol(Array.from({ length: 16 }, (_, k) => f.f32(p + 0x30 + 4 * k)))));
+    }
+    const subTex = []; if (nsub) { const n2 = f.u32(psub + 12), p2 = f.u32(psub + 16); for (let k = 0; k < n2; k++) subTex.push(f.u32(p2 + 4 * k)); }
+    const matTex = []; for (let i = 0; i < nmat; i++) { const t = f.u32(f.u32(pmat + 8 * i + 4) + 0xBC); matTex.push(t < subTex.length ? subTex[t] : t); }
+    const m = newMesh(name, 'dynamic', 0.01); m.source = 'ninja-uno'; const W = [];
+    const SZ = [0, 1, 2, 4];
+    for (let s = 0; s < nsub; s++) {
+      const so = psub + 20 * s, ns = f.u32(so + 4), ps = f.u32(so + 8);
+      for (let k = 0; k < ns; k++) {
+        const q = ps + 0x24 * k, node = f.u32(q + 16), mat = f.u32(q + 24), vli = f.u32(q + 28);
+        const vp = f.u32(pvl + 8 * vli + 4), vt = f.u32(vp + 4), nstrip = f.u8(vp + 14);
+        const pstr = f.u32(vp + 16), pdat = f.u32(vp + 20), ppal = f.u32(vp + 24), npal = f.u32(vp + 28), nv = f.u32(vp + 32);
+        const tc = vt & 3, col = (vt >> 2) & 7, nrm = (vt >> 5) & 3, pos = (vt >> 7) & 3, wt = (vt >> 9) & 3, wc = ((vt >> 14) & 7) + 1;
+        let o = 0, al = 1; const place = (n, s1) => { o = Math.ceil(o / s1) * s1; const r = o; o += n * s1; al = Math.max(al, s1); return r; };
+        const wo = wt ? place(wc, SZ[wt]) : -1, to = tc ? place(2, SZ[tc]) : -1; if (col) place(1, col === 7 ? 4 : 2); if (nrm) place(3, SZ[nrm]); const po = pos ? place(3, SZ[pos]) : -1;
+        const stride = f.u8(vp + 13) || Math.ceil(o / al) * al;
+        const pal = Array.from({ length: npal }, (_, j) => { const x = f.u32(ppal + 4 * j); return mtx[x] !== undefined ? mtx[x] : (x < nnode ? x : 0); });
+        const rd = (at, s1, sg) => s1 === 4 ? f.f32(at) : s1 === 2 ? (sg ? f.s16(at) / 32767 : f.u16(at) / 32768) : (sg ? ((f.u8(at) << 24) >> 24) / 127 : f.u8(at) / 128);
+        const base = m.P.length;
+        for (let v = 0; v < nv; v++) {
+          const a = pdat + stride * v, P = po < 0 ? [0, 0, 0] : [0, 1, 2].map(c => rd(a + po + c * SZ[pos], SZ[pos], 1)), U = to < 0 ? [0, 0] : [rd(a + to, SZ[tc], 0), rd(a + to + SZ[tc], SZ[tc], 0)];
+          addV(m, P, [U[0], U[1] - 1], [255, 255, 255, 255], null, { enc: 'ninja', p: pos === 3 ? f.base + a + po : -1, uv: tc === 3 ? f.base + a + to : -1 });
+          let ws = [];
+          if (wo >= 0 && pal.length) { for (let j = 0; j < wc && j < pal.length; j++) { const w = rd(a + wo + j * SZ[wt], SZ[wt], 0); if (w > 0) ws.push([pal[j], w]); }
+            const tot = ws.reduce((s_, x) => s_ + x[1], 0) || 1; ws = ws.map(x => [x[0], x[1] / tot]).sort((x, y) => y[1] - x[1]).slice(0, 4); }
+          W.push(ws.length ? ws : [[node < nnode ? node : 0, 1]]);
+        }
+        let o2 = base;
+        for (let j = 0; j < Math.max(1, nstrip); j++) {
+          const cnt = nstrip ? f.u32(pstr + 4 * j) : nv;
+          for (let t = 0; t + 2 < cnt; t++) {
+            const a = o2 + t, b = a + 1, c2 = a + 2;
+            if (same(m.P[a], m.P[b]) || same(m.P[b], m.P[c2]) || same(m.P[a], m.P[c2])) continue;
+            m.T.push(t % 2 === 0 ? [a, c2, b, mat] : [a, b, c2, mat]);      // stored clockwise like every other mesh
+          }
+          o2 += cnt;
+        }
+      }
+    }
+    m.skin = { parents, names: nm, bindWorld, bindLocal: bindWorld.map((Wb, b) => parents[b] < 0 ? Wb : SK.mul(SK.inv(bindWorld[parents[b]]), Wb)), weights: W, sv: null, clips: [] };
+    m.skin.offs = m.skin.bindLocal.map(L => [L[3], L[7], L[11]]); m.skin.lens = m.skin.offs.map(o_ => Math.hypot(...o_));
+    m.texNames = tex; m.matTex = matTex;
+    return m;
+  }
+  function merge(meshes) {     // fold the hands into the body rig (shared wrist bone, same bind matrix)
+    const body = meshes.find(m => /body/i.test(m.name)); if (!body) return meshes;
+    for (const part of meshes.filter(m => m !== body)) {
+      const sk = body.skin, ps = part.skin, index = {}; sk.names.forEach((n, i) => { if (index[n] === undefined) index[n] = i; });
+      const keep = new Set(); for (const ws of ps.weights) for (const [b0] of ws) { let b = b0; while (b >= 0 && index[ps.names[b]] === undefined) { keep.add(b); b = ps.parents[b]; } }
+      const remap = {};
+      ps.names.forEach((n, b) => {
+        if (index[n] !== undefined) remap[b] = index[n];
+        else if (keep.has(b)) { const np = remap[ps.parents[b]] !== undefined ? remap[ps.parents[b]] : -1; remap[b] = sk.parents.length;
+          sk.parents.push(np); sk.names.push(n); sk.bindWorld.push(ps.bindWorld[b]);
+          const L = np < 0 ? ps.bindWorld[b] : SK.mul(SK.inv(sk.bindWorld[np]), ps.bindWorld[b]); sk.bindLocal.push(L); sk.offs.push([L[3], L[7], L[11]]); sk.lens.push(Math.hypot(L[3], L[7], L[11])); }
+      });
+      const base = body.P.length;
+      for (const k of ['P', 'UV', 'C', 'N', 'recs']) body[k].push(...part[k]);
+      body.T.push(...part.T.map(t => [t[0] + base, t[1] + base, t[2] + base, t[3]]));
+      sk.weights.push(...ps.weights.map(ws => ws.map(([b, w]) => [remap[b] !== undefined ? remap[b] : 0, w])));
+    }
+    return [body];
+  }
+  function parse(bytes) {
+    const d = bytes.slice(), E = entries(d), textures = [], texIndex = {}, materials = [];
+    for (const e of E) if (/\.uvr$/i.test(e.name) && texIndex[e.name] === undefined) {
+      const t = decodeUvr(d, e.offset, e.size); texIndex[e.name] = textures.length;
+      textures.push({ name: e.name.replace(/\.uvr$/i, ''), width: t.width, height: t.height, rgba: t.rgba, uvr: true, info: t.info, copies: E.filter(x => x.name === e.name) });
+    }
+    let meshes = [];
+    for (const e of E) if (/\.uno$/i.test(e.name)) {
+      const ua = E.find(x => x.dir === e.dir && /\.una$/i.test(x.name));
+      const m = uno(d, e.offset, e.name.replace(/\.uno$/i, ''), ua ? una(d, ua.offset) : null);
+      const base = materials.length;
+      m.matTex.forEach((t, i) => materials.push({ texture: texIndex[m.texNames[t]] !== undefined ? texIndex[m.texNames[t]] : -1, name: `${m.name} mat${i}`, texName: m.texNames[t] }));
+      m.T.forEach(t => { t[3] += base; });
+      meshes.push(m);
+    }
+    meshes = merge(meshes);
+    for (const m of meshes) { m.space = 'world'; computeNormals(m); snapshot(m); }
+    return { fmdx: true, data: d, le: true, platform: 6, chunks: [{ tag: 'FMDX' }], entries: E, meshes, textures, materials };
+  }
+  function write(p) {        // vertex positions / UVs and replaced textures go back into the pack
+    const d = p.data.slice(), v = new DataView(d.buffer);
+    for (const m of p.meshes) m.P.forEach((P, i) => {
+      const O = m.orig, dP = neq(P, O.P[i]), dU = neq(m.UV[i], O.UV[i]); if (!dP && !dU) return;
+      for (const r of m.recs[i]) {
+        if (dP && r.p >= 0) for (let k = 0; k < 3; k++) v.setFloat32(r.p + 4 * k, P[k], true);
+        if (dU && r.uv >= 0) { v.setFloat32(r.uv, m.UV[i][0], true); v.setFloat32(r.uv + 4, m.UV[i][1] + 1, true); }
+      }
+    });
+    for (const t of p.textures) if (t.dirty) for (const e of t.copies) encodeUvr(d, e.offset, e.size, t.rgba);
+    return d;
+  }
+  return { parse, write, entries, decodeUvr, encodeUvr };
+})();
+
+G.CodeK = { NJ, SK, PLATFORM, WORLD_SCALE, DYN_SCALE, lzssDecompress, lzssCompress, loadBytes, parseLevel, writeLevel, parseTin, writeTin,
+  parseGfx, writeGfx, parseCp2, decodeTexture, encodeTexture, layout, sniff, computeNormals };
+})(typeof globalThis !== 'undefined' ? globalThis : window);
+
+</script>
+<script>
+// Code K-On! exporters: glTF / GLB / FBX (binary 7.4) / DAE / SMD / OBJ + ZIP packer.
+// pngEncode(rgba, w, h) -> Promise<Uint8Array> is supplied by the host (canvas in browsers).
+(function (G) {
+'use strict';
+const enc = new TextEncoder();
+
+// Game space is right-handed Y-up with clockwise fronts (GX): positions kept, triangles reversed to CCW.
+// UV: texture row = 1 + v  ->  top-left origin (u, 1 + v).
+const FPS = 30;
+const convOf = () => [1, 1, 1];
+function convMat(M, c, s) {
+  const R = [0, 1, 2].map(i => [0, 1, 2].map(j => M[i * 4 + j] * c[i] * c[j]));
+  return { R, t: [0, 1, 2].map(i => M[i * 4 + 3] * c[i] * s) };
+}
+function buildSkin(m, c, s) {
+  const SK = G.CodeK.SK, sk = m.skin, nb = sk.parents.length;
+  const x = { names: sk.parents.map((_, b) => m.name + '_' + (sk.names ? sk.names[b] : 'Bone' + String(b).padStart(2, '0'))), parents: sk.parents.slice(),
+    bind_t: [], bind_q: [], bind_world: [], inv_bind: [], joints: [], weights: [], clips: [] };
+  for (let b = 0; b < nb; b++) {
+    const L = convMat(sk.bindLocal[b], c, s); x.bind_t.push(L.t); x.bind_q.push(SK.matToQuat(L.R));
+    const Wc = convMat(sk.bindWorld[b], c, s), W = SK.m4(Wc.R, Wc.t); x.bind_world.push(W); x.inv_bind.push(SK.inv(W));
+  }
+  for (const ws of sk.weights || []) {        // n-bone weights (Ninja models)
+    const j = [0, 0, 0, 0], w = [0, 0, 0, 0]; ws.slice(0, 4).forEach(([b, v], k) => { j[k] = b; w[k] = v; }); x.joints.push(j); x.weights.push(w);
+  }
+  for (const [p1, p2, b0, b1, w0, w1] of sk.sv || []) {
+    if (b1 === 255 || !w1) { x.joints.push([b0, 0, 0, 0]); x.weights.push([1, 0, 0, 0]); }
+    else { const tot = (w0 + w1) || 1; x.joints.push([b0, b1, 0, 0]); x.weights.push([w0 / tot, w1 / tot, 0, 0]); }
+  }
+  for (const clip of sk.clips) {
+    const T = [], Q = [];
+    for (let fr = 0; fr < Math.max(1, clip.frames); fr++) {
+      const L = SK.clipLocal(sk, clip, fr), tt = [], qq = [];
+      for (let b = 0; b < nb; b++) {
+        const cm = convMat(L[b], c, s); tt.push(cm.t); let q = SK.matToQuat(cm.R);
+        if (Q.length && q.reduce((a, v, k) => a + v * Q[Q.length - 1][b][k], 0) < 0) q = q.map(v => -v);
+        qq.push(q);
+      }
+      T.push(tt); Q.push(qq);
+    }
+    x.clips.push({ name: clip.name, frames: clip.frames, t: T, q: Q });
+  }
+  return x;
+}
+function build(scene) {
+  const out = [], mats = new Map();
+  for (const m of scene.meshes) {
+    if (!m.T.length || m.hidden) continue;
+    const s = m.scale, c = convOf(m.space), x = { name: m.name, P: [], N: [], UV: [], C: [], groups: [], skin: null };
+    m.P.forEach((p, i) => {
+      x.P.push([p[0] * s * c[0], p[1] * s * c[1], p[2] * s * c[2]]);
+      const n = m.N[i] || [0, 1, 0], l = Math.hypot(...n) || 1; x.N.push([n[0] / l * c[0], n[1] / l * c[1], n[2] / l * c[2]]);
+      x.UV.push([m.UV[i][0], 1 + m.UV[i][1]]); x.C.push(m.C[i]);
+    });
+    if (m.skin && m.skin.bindWorld) x.skin = buildSkin(m, c, s);
+    const by = new Map();
+    for (const [a, b, cc, mid] of m.T) { if (!by.has(mid)) by.set(mid, []); by.get(mid).push(a, cc, b); }
+    for (const [mid, idx] of [...by.entries()].sort((a, b) => a[0] - b[0])) {
+      const tex = scene.materialTexture(mid), name = 'mat' + String(mid).padStart(2, '0');
+      mats.set(mid, { name, texture: tex, id: mid }); x.groups.push({ name, tex, idx });
+    }
+    out.push(x);
+  }
+  return { meshes: out, mats: [...mats.values()].sort((a, b) => a.id - b.id) };
+}
+const texFile = (scene, ti) => 'textures/' + scene.textures[ti].name + '.png';
+const usedTextures = (scene, mats) => [...new Set(mats.map(m => m.texture).filter(t => t !== null && t !== undefined))].sort((a, b) => a - b);
+
+// ------------------------------------------------------------------ glTF
+async function gltf(scene, png, binary) {
+  const { meshes, mats } = build(scene);
+  const chunks = []; let len = 0; const views = [], accs = [];
+  const addView = (u8, target) => { const pad = (4 - len % 4) % 4; if (pad) { chunks.push(new Uint8Array(pad)); len += pad; }
+    views.push(Object.assign({ buffer: 0, byteOffset: len, byteLength: u8.length }, target ? { target } : {})); chunks.push(u8); len += u8.length; return views.length - 1; };
+  const addAcc = (view, componentType, count, type, extra) => { accs.push(Object.assign({ bufferView: view, componentType, count, type }, extra || {})); return accs.length - 1; };
+  const f32 = a => new Uint8Array(new Float32Array(a).buffer);
+  const gl = { asset: { version: '2.0', generator: 'Code K-On! Model Editor' }, scene: 0, scenes: [{ name: scene.name, nodes: [] }],
+    nodes: [], meshes: [], materials: [], textures: [], images: [], samplers: [{ magFilter: 9729, minFilter: 9987, wrapS: 10497, wrapT: 10497 }] };
+  const files = [];
+  const texIndex = new Map();
+  for (const ti of usedTextures(scene, mats)) {
+    const t = scene.textures[ti], p = await png(t.rgba, t.width, t.height);
+    if (binary) gl.images.push({ name: t.name, mimeType: 'image/png', bufferView: addView(p) });
+    else { gl.images.push({ name: t.name, uri: texFile(scene, ti) }); files.push([texFile(scene, ti), p]); }
+    gl.textures.push({ sampler: 0, source: gl.images.length - 1, name: t.name }); texIndex.set(ti, gl.textures.length - 1);
+  }
+  const matIndex = new Map(), animMap = new Map();
+  for (const mt of mats) {
+    const pbr = { baseColorFactor: [1, 1, 1, 1], metallicFactor: 0, roughnessFactor: 1 };
+    if (texIndex.has(mt.texture)) pbr.baseColorTexture = { index: texIndex.get(mt.texture) };
+    let mode = { alphaMode: 'OPAQUE' };
+    if (mt.texture != null) {
+      const a = scene.textures[mt.texture].rgba; let soft = 0, mn = 255;
+      for (let i = 3; i < a.length; i += 4) { if (a[i] > 16 && a[i] < 240) soft++; if (a[i] < mn) mn = a[i]; }
+      if (soft > a.length / 4 * 0.05) mode = { alphaMode: 'BLEND' }; else if (mn < 128) mode = { alphaMode: 'MASK', alphaCutoff: 0.5 };
+    }
+    gl.materials.push(Object.assign({ name: mt.name, pbrMetallicRoughness: pbr, doubleSided: true }, mode));
+    matIndex.set(mt.name, gl.materials.length - 1);
+  }
+  for (const x of meshes) {
+    const n = x.P.length, mn = [0, 1, 2].map(i => Math.min(...x.P.map(p => p[i]))), mx = [0, 1, 2].map(i => Math.max(...x.P.map(p => p[i])));
+    const pa = addAcc(addView(f32(x.P.flat()), 34962), 5126, n, 'VEC3', { min: mn, max: mx });
+    const na = addAcc(addView(f32(x.N.flat()), 34962), 5126, n, 'VEC3');
+    const ta = addAcc(addView(f32(x.UV.flat()), 34962), 5126, n, 'VEC2');
+    const ca = addAcc(addView(new Uint8Array(x.C.flatMap(c => [c[0], c[1], c[2], 255])), 34962), 5121, n, 'VEC4', { normalized: true });
+    const ga = addAcc(addView(f32(x.C.map(c => c[3] / 255)), 34962), 5126, n, 'SCALAR');   // raw game alpha (not opacity)
+    const attrs = { POSITION: pa, NORMAL: na, TEXCOORD_0: ta, COLOR_0: ca, _GAME_ALPHA: ga };
+    if (x.skin) {
+      attrs.JOINTS_0 = addAcc(addView(new Uint8Array(new Uint16Array(x.skin.joints.flat()).buffer), 34962), 5123, n, 'VEC4');
+      attrs.WEIGHTS_0 = addAcc(addView(f32(x.skin.weights.flat()), 34962), 5126, n, 'VEC4');
+    }
+    const prims = x.groups.map(g => ({ attributes: Object.assign({}, attrs),
+      indices: addAcc(addView(new Uint8Array(new Uint32Array(g.idx).buffer), 34963), 5125, g.idx.length, 'SCALAR'), material: matIndex.get(g.name) }));
+    gl.meshes.push({ name: x.name, primitives: prims });
+    if (x.skin) {
+      const sk = x.skin, base = gl.nodes.length;
+      sk.names.forEach((nm, b) => gl.nodes.push({ name: nm, translation: sk.bind_t[b], rotation: sk.bind_q[b] }));
+      sk.parents.forEach((p, b) => { if (p >= 0) (gl.nodes[base + p].children = gl.nodes[base + p].children || []).push(base + b); });
+      const roots = sk.parents.map((p, b) => p < 0 ? base + b : -1).filter(v => v >= 0);
+      const ibm = f32(sk.inv_bind.flatMap(M => [0, 1, 2, 3].flatMap(c => [0, 1, 2, 3].map(r => M[r * 4 + c]))));
+      (gl.skins = gl.skins || []).push({ name: x.name + '_skin', joints: sk.names.map((_, b) => base + b), skeleton: roots[0], inverseBindMatrices: addAcc(addView(ibm), 5126, sk.names.length, 'MAT4') });
+      gl.nodes.push({ name: x.name, mesh: gl.meshes.length - 1, skin: gl.skins.length - 1 });
+      gl.scenes[0].nodes.push(...roots, gl.nodes.length - 1);
+      for (const clip of sk.clips) {
+        if (!animMap.has(clip.name)) animMap.set(clip.name, { name: clip.name, samplers: [], channels: [] });
+        const an = animMap.get(clip.name), nf = clip.t.length, times = Array.from({ length: nf }, (_, f) => f / FPS);
+        const ta2 = addAcc(addView(f32(times)), 5126, nf, 'SCALAR', { min: [times[0]], max: [times[nf - 1]] });
+        sk.names.forEach((_, b) => {
+          for (const [path, data, typ] of [['translation', clip.t.map(fr => fr[b]), 'VEC3'], ['rotation', clip.q.map(fr => fr[b]), 'VEC4']]) {
+            an.samplers.push({ input: ta2, output: addAcc(addView(f32(data.flat())), 5126, nf, typ), interpolation: 'LINEAR' });
+            an.channels.push({ sampler: an.samplers.length - 1, target: { node: base + b, path } });
+          }
+        });
+      }
+    } else { gl.nodes.push({ name: x.name, mesh: gl.meshes.length - 1 }); gl.scenes[0].nodes.push(gl.nodes.length - 1); }
+  }
+  if (animMap.size) gl.animations = [...animMap.values()];
+  for (const k of ['textures', 'images', 'materials', 'samplers']) if (!gl[k].length || (k === 'samplers' && !gl.textures.length)) delete gl[k];
+  const pad = (4 - len % 4) % 4; if (pad) { chunks.push(new Uint8Array(pad)); len += pad; }
+  const bin = concat(chunks);
+  gl.bufferViews = views; gl.accessors = accs;
+  if (binary) {
+    gl.buffers = [{ byteLength: bin.length }];
+    let js = enc.encode(JSON.stringify(gl)); const jp = (4 - js.length % 4) % 4;
+    js = concat([js, enc.encode(' '.repeat(jp))]);
+    const head = new DataView(new ArrayBuffer(20));
+    head.setUint32(0, 0x46546C67, true); head.setUint32(4, 2, true); head.setUint32(8, 12 + 8 + js.length + 8 + bin.length, true);
+    head.setUint32(12, js.length, true); head.setUint32(16, 0x4E4F534A, true);
+    const bh = new DataView(new ArrayBuffer(8)); bh.setUint32(0, bin.length, true); bh.setUint32(4, 0x004E4942, true);
+    return [[scene.name + '.glb', concat([new Uint8Array(head.buffer), js, new Uint8Array(bh.buffer), bin])]];
+  }
+  gl.buffers = [{ byteLength: bin.length, uri: scene.name + '.bin' }];
+  return [[scene.name + '.gltf', enc.encode(JSON.stringify(gl, null, 1))], [scene.name + '.bin', bin], ...files];
+}
+
+// ------------------------------------------------------------------ OBJ
+async function obj(scene, png) {
+  const { meshes, mats } = build(scene); const L = ['# Code K-On! export', 'mtllib ' + scene.name + '.mtl'], M = [];
+  for (const mt of mats) { M.push('newmtl ' + mt.name, 'Kd 1 1 1', 'd 1'); if (mt.texture != null) M.push('map_Kd ' + texFile(scene, mt.texture), 'map_d ' + texFile(scene, mt.texture)); M.push(''); }
+  let vo = 1;
+  for (const x of meshes) {
+    L.push('o ' + x.name);
+    x.P.forEach((p, i) => L.push(`v ${p.map(v => v.toFixed(6)).join(' ')} ${x.C[i].slice(0, 3).map(c => (c / 255).toFixed(4)).join(' ')}`));
+    x.UV.forEach(t => L.push(`vt ${t[0].toFixed(6)} ${(1 - t[1]).toFixed(6)}`));
+    x.N.forEach(n => L.push(`vn ${n.map(v => v.toFixed(6)).join(' ')}`));
+    for (const g of x.groups) { L.push('usemtl ' + g.name); for (let i = 0; i < g.idx.length; i += 3) { const f = [0, 1, 2].map(k => g.idx[i + k] + vo); L.push('f ' + f.map(v => `${v}/${v}/${v}`).join(' ')); } }
+    vo += x.P.length;
+  }
+  return [[scene.name + '.obj', enc.encode(L.join('\n') + '\n')], [scene.name + '.mtl', enc.encode(M.join('\n'))], ...await texFiles(scene, mats, png)];
+}
+async function texFiles(scene, mats, png) {
+  const r = []; for (const ti of usedTextures(scene, mats)) { const t = scene.textures[ti]; r.push([texFile(scene, ti), await png(t.rgba, t.width, t.height)]); } return r;
+}
+
+// ------------------------------------------------------------------ DAE
+const rowMat = M => M.map(v => +v.toPrecision(7)).join(' ');   // 4x4 row-major
+const localMat = (t, q) => { const SK = G.CodeK.SK; return SK.m4(SK.qmat(q[0], q[1], q[2], q[3]), t); };
+async function dae(scene, png) {
+  const { meshes, mats } = build(scene); const fl = a => a.map(v => (+v).toFixed(6)).join(' ');
+  const esc = s => String(s).replace(/[<>&"]/g, c => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;' })[c]);
+  const L = ['<?xml version="1.0" encoding="utf-8"?>', '<COLLADA xmlns="http://www.collada.org/2005/11/COLLADASchema" version="1.4.1">',
+    '<asset><contributor><authoring_tool>Code K-On! Model Editor</authoring_tool></contributor><unit name="meter" meter="1"/><up_axis>Y_UP</up_axis></asset>', '<library_images>'];
+  for (const ti of usedTextures(scene, mats)) { const n = scene.textures[ti].name; L.push(`<image id="img_${n}" name="${n}"><init_from>${texFile(scene, ti)}</init_from></image>`); }
+  L.push('</library_images><library_effects>');
+  for (const mt of mats) {
+    L.push(`<effect id="fx_${mt.name}"><profile_COMMON>`); let diff = '<color>1 1 1 1</color>';
+    if (mt.texture != null) { const n = scene.textures[mt.texture].name;
+      L.push(`<newparam sid="${n}-surface"><surface type="2D"><init_from>img_${n}</init_from></surface></newparam><newparam sid="${n}-sampler"><sampler2D><source>${n}-surface</source></sampler2D></newparam>`);
+      diff = `<texture texture="${n}-sampler" texcoord="UVMap"/>`; }
+    L.push(`<technique sid="common"><lambert><diffuse>${diff}</diffuse></lambert></technique></profile_COMMON></effect>`);
+  }
+  L.push('</library_effects><library_materials>');
+  for (const mt of mats) L.push(`<material id="${mt.name}" name="${mt.name}"><instance_effect url="#fx_${mt.name}"/></material>`);
+  L.push('</library_materials><library_geometries>');
+  meshes.forEach((x, gi) => {
+    const g = 'geom' + gi, n = x.P.length; L.push(`<geometry id="${g}" name="${esc(x.name)}"><mesh>`);
+    for (const [sid, data, stride, names] of [['pos', x.P, 3, 'XYZ'], ['nrm', x.N, 3, 'XYZ'], ['uv', x.UV.map(t => [t[0], 1 - t[1]]), 2, 'ST'], ['col', x.C.map(c => [c[0] / 255, c[1] / 255, c[2] / 255, 1]), 4, 'RGBA']]) {
+      const flat = data.flat();
+      L.push(`<source id="${g}-${sid}"><float_array id="${g}-${sid}-a" count="${flat.length}">${fl(flat)}</float_array><technique_common><accessor source="#${g}-${sid}-a" count="${n}" stride="${stride}">${[...names].map(c => `<param name="${c}" type="float"/>`).join('')}</accessor></technique_common></source>`);
+    }
+    L.push(`<vertices id="${g}-v"><input semantic="POSITION" source="#${g}-pos"/></vertices>`);
+    for (const gr of x.groups) L.push(`<triangles material="${gr.name}" count="${gr.idx.length / 3}"><input semantic="VERTEX" source="#${g}-v" offset="0"/><input semantic="NORMAL" source="#${g}-nrm" offset="0"/><input semantic="TEXCOORD" source="#${g}-uv" offset="0" set="0"/><input semantic="COLOR" source="#${g}-col" offset="0" set="0"/><p>${gr.idx.join(' ')}</p></triangles>`);
+    L.push('</mesh></geometry>');
+  });
+  L.push('</library_geometries>');
+  const skinned = meshes.map((x, gi) => [gi, x]).filter(([, x]) => x.skin);
+  if (skinned.length) {
+    L.push('<library_controllers>');
+    for (const [gi, x] of skinned) {
+      const sk = x.skin, nb = sk.names.length, c = 'ctrl' + gi, jn = sk.names.map((_, b) => `J${gi}_${b}`);
+      const wts = [], vc = [], vv = [];
+      sk.joints.forEach((j, v) => { let k = 0; j.forEach((jj, q) => { const w = sk.weights[v][q]; if (w > 0) { vv.push(jj, wts.length); wts.push(w); k++; } }); vc.push(k); });
+      L.push(`<controller id="${c}" name="${esc(x.name)}_skin"><skin source="#geom${gi}"><bind_shape_matrix>1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1</bind_shape_matrix>`);
+      L.push(`<source id="${c}-j"><Name_array id="${c}-j-a" count="${nb}">${jn.join(' ')}</Name_array><technique_common><accessor source="#${c}-j-a" count="${nb}" stride="1"><param name="JOINT" type="name"/></accessor></technique_common></source>`);
+      L.push(`<source id="${c}-ib"><float_array id="${c}-ib-a" count="${nb * 16}">${sk.inv_bind.map(rowMat).join(' ')}</float_array><technique_common><accessor source="#${c}-ib-a" count="${nb}" stride="16"><param name="TRANSFORM" type="float4x4"/></accessor></technique_common></source>`);
+      L.push(`<source id="${c}-w"><float_array id="${c}-w-a" count="${wts.length}">${wts.map(w => w.toFixed(6)).join(' ')}</float_array><technique_common><accessor source="#${c}-w-a" count="${wts.length}" stride="1"><param name="WEIGHT" type="float"/></accessor></technique_common></source>`);
+      L.push(`<joints><input semantic="JOINT" source="#${c}-j"/><input semantic="INV_BIND_MATRIX" source="#${c}-ib"/></joints>`);
+      L.push(`<vertex_weights count="${vc.length}"><input semantic="JOINT" source="#${c}-j" offset="0"/><input semantic="WEIGHT" source="#${c}-w" offset="1"/><vcount>${vc.join(' ')}</vcount><v>${vv.join(' ')}</v></vertex_weights></skin></controller>`);
+    }
+    L.push('</library_controllers><library_animations>');
+    const ranges = []; let t0 = 0;
+    skinned[0][1].skin.clips.forEach((clip0, ci) => {
+      const nf = clip0.t.length, times = Array.from({ length: nf }, (_, f) => t0 + f / FPS), ids = [];
+      for (const [gi, x] of skinned) {
+        const clip = x.skin.clips[ci]; if (!clip) continue;
+        x.skin.names.forEach((_, b) => {
+          const id = `a${ci}_${gi}_${b}`; ids.push(id);
+          L.push(`<animation id="${id}"><source id="${id}-in"><float_array id="${id}-in-a" count="${nf}">${times.map(t => t.toFixed(6)).join(' ')}</float_array><technique_common><accessor source="#${id}-in-a" count="${nf}" stride="1"><param name="TIME" type="float"/></accessor></technique_common></source>`);
+          L.push(`<source id="${id}-out"><float_array id="${id}-out-a" count="${nf * 16}">${clip.t.map((_, f) => rowMat(localMat(clip.t[f][b], clip.q[f][b]))).join(' ')}</float_array><technique_common><accessor source="#${id}-out-a" count="${nf}" stride="16"><param name="TRANSFORM" type="float4x4"/></accessor></technique_common></source>`);
+          L.push(`<source id="${id}-int"><Name_array id="${id}-int-a" count="${nf}">${Array(nf).fill('LINEAR').join(' ')}</Name_array><technique_common><accessor source="#${id}-int-a" count="${nf}" stride="1"><param name="INTERPOLATION" type="name"/></accessor></technique_common></source>`);
+          L.push(`<sampler id="${id}-s"><input semantic="INPUT" source="#${id}-in"/><input semantic="OUTPUT" source="#${id}-out"/><input semantic="INTERPOLATION" source="#${id}-int"/></sampler><channel source="#${id}-s" target="J${gi}_${b}/transform"/></animation>`);
+        });
+      }
+      ranges.push([clip0.name, t0, times[nf - 1], ids]); t0 = times[nf - 1] + 1 / FPS;
+    });
+    L.push('</library_animations><library_animation_clips>');
+    for (const [nm, a0, a1, ids] of ranges) L.push(`<animation_clip id="clip_${esc(nm)}" name="${esc(nm)}" start="${a0.toFixed(6)}" end="${a1.toFixed(6)}">${ids.map(i => `<instance_animation url="#${i}"/>`).join('')}</animation_clip>`);
+    L.push('</library_animation_clips>');
+  }
+  L.push(`<library_visual_scenes><visual_scene id="Scene" name="${esc(scene.name)}">`);
+  const jointXml = (gi, sk, b) => `<node id="J${gi}_${b}" sid="J${gi}_${b}" name="${esc(sk.names[b])}" type="JOINT"><matrix sid="transform">${rowMat(localMat(sk.bind_t[b], sk.bind_q[b]))}</matrix>${sk.parents.map((p, c) => p === b ? jointXml(gi, sk, c) : '').join('')}</node>`;
+  meshes.forEach((x, gi) => {
+    const bind = '<bind_material><technique_common>' + x.groups.map(gr => `<instance_material symbol="${gr.name}" target="#${gr.name}"><bind_vertex_input semantic="UVMap" input_semantic="TEXCOORD" input_set="0"/></instance_material>`).join('') + '</technique_common></bind_material>';
+    if (x.skin) {
+      const roots = x.skin.parents.map((p, b) => p < 0 ? b : -1).filter(b => b >= 0);
+      roots.forEach(r => L.push(jointXml(gi, x.skin, r)));
+      L.push(`<node id="node${gi}" name="${esc(x.name)}" type="NODE"><instance_controller url="#ctrl${gi}">${roots.map(r => `<skeleton>#J${gi}_${r}</skeleton>`).join('')}${bind}</instance_controller></node>`);
+    } else L.push(`<node id="node${gi}" name="${esc(x.name)}" type="NODE"><instance_geometry url="#geom${gi}">${bind}</instance_geometry></node>`);
+  });
+  L.push('</visual_scene></library_visual_scenes><scene><instance_visual_scene url="#Scene"/></scene></COLLADA>');
+  return [[scene.name + '.dae', enc.encode(L.join('\n'))], ...await texFiles(scene, mats, png)];
+}
+
+// ------------------------------------------------------------------ SMD (Z-up, centimetres; skeleton + weights; one file per clip)
+function smdEuler(M) {   // 4x4 -> (rx, ry, rz) radians, matrix = Rz*Ry*Rx
+  const b = Math.asin(Math.max(-1, Math.min(1, -M[8])));
+  return Math.abs(M[8]) < 0.999999 ? [Math.atan2(M[9], M[10]), b, Math.atan2(M[4], M[0])] : [Math.atan2(-M[6], M[5]), b, 0];
+}
+async function smd(scene, png) {
+  const SK = G.CodeK.SK, { meshes, mats } = build(scene), S = 100;
+  const A = [1, 0, 0, 0, 0, 0, -1, 0, 0, 1, 0, 0, 0, 0, 0, 1];
+  const nodes = [['root', -1]], base = {};
+  meshes.forEach((x, gi) => { if (x.skin) { base[gi] = nodes.length; x.skin.names.forEach((nm, b) => { const p = x.skin.parents[b]; nodes.push([nm, p >= 0 ? base[gi] + p : 0]); }); } });
+  const boneLine = (i, M) => { const [rx, ry, rz] = smdEuler(M); return `${i} ${(M[3] * S).toFixed(6)} ${(M[7] * S).toFixed(6)} ${(M[11] * S).toFixed(6)} ${rx.toFixed(6)} ${ry.toFixed(6)} ${rz.toFixed(6)}`; };
+  const frameLines = get => { const o = ['0 0 0 0 0 0 0']; meshes.forEach((x, gi) => { if (!x.skin) return; x.skin.parents.forEach((p, b) => { let M = get(x.skin, b); if (p < 0) M = SK.mul(A, M); o.push(boneLine(base[gi] + b, M)); }); }); return o; };
+  const head = ['version 1', 'nodes', ...nodes.map(([n, p], i) => `${i} "${n}" ${p}`), 'end'];
+  const L = [...head, 'skeleton', 'time 0', ...frameLines((sk, b) => localMat(sk.bind_t[b], sk.bind_q[b])), 'end', 'triangles'];
+  meshes.forEach((x, gi) => {
+    for (const g of x.groups) {
+      const tn = g.tex != null ? scene.textures[g.tex].name + '.png' : g.name;
+      for (let i = 0; i < g.idx.length; i += 3) {
+        L.push(tn);
+        for (const k of g.idx.slice(i, i + 3)) {
+          const p = x.P[k], n = x.N[k], t = x.UV[k];
+          let line = `0 ${(p[0] * S).toFixed(6)} ${(-p[2] * S).toFixed(6)} ${(p[1] * S).toFixed(6)} ${n[0].toFixed(6)} ${(-n[2]).toFixed(6)} ${n[1].toFixed(6)} ${t[0].toFixed(6)} ${(1 - t[1]).toFixed(6)}`;
+          if (x.skin) { const links = x.skin.joints[k].map((j, q) => [base[gi] + j, x.skin.weights[k][q]]).filter(l => l[1] > 0); line += ` ${links.length} ` + links.map(l => `${l[0]} ${l[1].toFixed(6)}`).join(' '); }
+          L.push(line);
+        }
+      }
+    }
+  });
+  L.push('end');
+  const out = [[scene.name + '.smd', enc.encode(L.join('\n') + '\n')]];
+  const sk0 = meshes.find(x => x.skin);
+  if (sk0) sk0.skin.clips.forEach((clip, ci) => {
+    const a_ = [...head, 'skeleton'];
+    for (let f = 0; f < clip.t.length; f++) { a_.push('time ' + f); a_.push(...frameLines((sk, b) => localMat(sk.clips[ci].t[f][b], sk.clips[ci].q[f][b]))); }
+    a_.push('end'); out.push([`${scene.name}_${clip.name}.smd`, enc.encode(a_.join('\n') + '\n')]);
+  });
+  const tex = (await texFiles(scene, mats, png)).map(([n, d]) => [n.replace('textures/', ''), d]);
+  return [...out, ...tex];
+}
+
+// ------------------------------------------------------------------ FBX binary 7.4
+const KT = 46186158000n;
+function eulerXYZ(q) {   // -> FBX XYZ degrees (matrix = Rz*Ry*Rx)
+  const m = G.CodeK.SK.qmat(q[0], q[1], q[2], q[3]), b = Math.asin(Math.max(-1, Math.min(1, -m[2][0])));
+  const r = Math.abs(m[2][0]) < 0.999999 ? [Math.atan2(m[2][1], m[2][2]), b, Math.atan2(m[1][0], m[0][0])] : [Math.atan2(-m[1][2], m[1][1]), b, 0];
+  return r.map(v => v * 180 / Math.PI);
+}
+function N(name, props, children) { return { name, props: props || [], children: children || [] }; }
+function fbxProp(v) {
+  if (v && v.t) {   // typed array {t:'d'|'i'|'f'|'l', a:[...]}
+    const n = v.a.length, sz = (v.t === 'd' || v.t === 'l') ? 8 : 4, b = new DataView(new ArrayBuffer(13 + n * sz));
+    b.setUint8(0, v.t.charCodeAt(0)); b.setUint32(1, n, true); b.setUint32(5, 0, true); b.setUint32(9, n * sz, true);
+    v.a.forEach((x, i) => {
+      if (v.t === 'd') b.setFloat64(13 + i * 8, x, true); else if (v.t === 'f') b.setFloat32(13 + i * 4, x, true);
+      else if (v.t === 'l') b.setBigInt64(13 + i * 8, BigInt(x), true); else b.setInt32(13 + i * 4, x, true);
+    });
+    return new Uint8Array(b.buffer);
+  }
+  if (typeof v === 'boolean') return new Uint8Array([67, v ? 1 : 0]);
+  if (typeof v === 'number' && Number.isInteger(v) && !Object.is(v, -0) && v._f === undefined) {
+    if (v >= -2147483648 && v < 2147483648) { const b = new DataView(new ArrayBuffer(5)); b.setUint8(0, 73); b.setInt32(1, v, true); return new Uint8Array(b.buffer); }
+    const b = new DataView(new ArrayBuffer(9)); b.setUint8(0, 76); b.setBigInt64(1, BigInt(v), true); return new Uint8Array(b.buffer);
+  }
+  if (typeof v === 'number' || (v && v.f !== undefined)) { const x = typeof v === 'number' ? v : v.f; const b = new DataView(new ArrayBuffer(9)); b.setUint8(0, 68); b.setFloat64(1, x, true); return new Uint8Array(b.buffer); }
+  if (typeof v === 'bigint') { const b = new DataView(new ArrayBuffer(9)); b.setUint8(0, 76); b.setBigInt64(1, v, true); return new Uint8Array(b.buffer); }
+  if (v instanceof Uint8Array) { const b = new Uint8Array(5 + v.length); b[0] = 82; new DataView(b.buffer).setUint32(1, v.length, true); b.set(v, 5); return b; }
+  const s = typeof v === 'string' ? enc.encode(v).length !== v.length ? enc.encode(v) : Uint8Array.from(v, c => c.charCodeAt(0) & 255) : enc.encode(String(v));
+  const b = new Uint8Array(5 + s.length); b[0] = 83; new DataView(b.buffer).setUint32(1, s.length, true); b.set(s, 5); return b;
+}
+const F = x => ({ f: x });   // force double
+function fbxNode(n, base) {
+  const props = concat(n.props.map(fbxProp)), name = enc.encode(n.name), hdr = 13 + name.length;
+  const parts = [props]; let cur = base + hdr + props.length;
+  if (n.children.length) { for (const c of n.children) { const b = fbxNode(c, cur); parts.push(b); cur += b.length; } parts.push(new Uint8Array(13)); }
+  const body = concat(parts), out = new Uint8Array(hdr + body.length), dv = new DataView(out.buffer);
+  dv.setUint32(0, base + out.length, true); dv.setUint32(4, n.props.length, true); dv.setUint32(8, props.length, true); out[12] = name.length;
+  out.set(name, 13); out.set(body, hdr); return out;
+}
+const P70 = (name, type, label, flags, ...vals) => N('P', [name, type, label, flags, ...vals]);
+async function fbx(scene, png) {
+  const { meshes, mats } = build(scene); let uid = 1000000; const id = () => BigInt(++uid);
+  const objs = [], conns = []; const counts = { Model: 0, Geometry: 0, Material: 0, Texture: 0, Video: 0 };
+  const texIds = new Map(), matIds = new Map(), SEP = '\x00\x01', skinned = [];
+  for (const ti of usedTextures(scene, mats)) {
+    const t = scene.textures[ti], fn = texFile(scene, ti), data = await png(t.rgba, t.width, t.height);
+    const vid = id(), tid = id();
+    objs.push(N('Video', [vid, t.name + SEP + 'Video', 'Clip'], [N('Type', ['Clip']), N('Properties70', [], [P70('Path', 'KString', 'XRefUrl', '', fn)]),
+      N('UseMipMap', [0]), N('Filename', [fn]), N('RelativeFilename', [fn]), N('Content', [data])]));
+    objs.push(N('Texture', [tid, t.name + SEP + 'Texture', ''], [N('Type', ['TextureVideoClip']), N('Version', [202]), N('TextureName', [t.name + SEP + 'Texture']),
+      N('Properties70', [], [P70('UseMaterial', 'bool', '', '', 1)]), N('Media', [t.name + SEP + 'Video']), N('FileName', [fn]), N('RelativeFilename', [fn]),
+      N('ModelUVTranslation', [F(0), F(0)]), N('ModelUVScaling', [F(1), F(1)]), N('Texture_Alpha_Source', ['None']), N('Cropping', [0, 0, 0, 0])]));
+    conns.push(N('C', ['OO', vid, tid])); texIds.set(ti, tid); counts.Video++; counts.Texture++;
+  }
+  for (const mt of mats) {
+    const mid = id();
+    objs.push(N('Material', [mid, mt.name + SEP + 'Material', ''], [N('Version', [102]), N('ShadingModel', ['lambert']), N('MultiLayer', [0]),
+      N('Properties70', [], [P70('DiffuseColor', 'Color', '', 'A', F(1), F(1), F(1)), P70('DiffuseFactor', 'Number', '', 'A', F(1))])]));
+    matIds.set(mt.name, mid); counts.Material++;
+    if (texIds.has(mt.texture)) conns.push(N('C', ['OP', texIds.get(mt.texture), mid, 'DiffuseColor']));
+  }
+  for (const x of meshes) {
+    const gid = id(), mid = id(), poly = [], pmat = [];
+    x.groups.forEach((g, gi) => { for (let i = 0; i < g.idx.length; i += 3) { poly.push(g.idx[i], g.idx[i + 1], -g.idx[i + 2] - 1); pmat.push(gi); } });
+    const pv = poly.map(i => i >= 0 ? i : -i - 1);
+    const layer = (nm, name, map, ref, key, arr) => N(nm, [0], [N('Version', [101]), N('Name', [name]), N('MappingInformationType', [map]), N('ReferenceInformationType', [ref]), N(key, [arr])]);
+    objs.push(N('Geometry', [gid, x.name + SEP + 'Geometry', 'Mesh'], [N('Properties70'), N('GeometryVersion', [124]),
+      N('Vertices', [{ t: 'd', a: x.P.flat() }]), N('PolygonVertexIndex', [{ t: 'i', a: poly }]),
+      layer('LayerElementNormal', '', 'ByPolygonVertex', 'Direct', 'Normals', { t: 'd', a: pv.flatMap(i => x.N[i]) }),
+      layer('LayerElementColor', 'Col', 'ByPolygonVertex', 'Direct', 'Colors', { t: 'd', a: pv.flatMap(i => [x.C[i][0] / 255, x.C[i][1] / 255, x.C[i][2] / 255, 1]) }),
+      layer('LayerElementUV', 'UVMap', 'ByPolygonVertex', 'Direct', 'UV', { t: 'd', a: pv.flatMap(i => [x.UV[i][0], 1 - x.UV[i][1]]) }),
+      layer('LayerElementMaterial', '', 'ByPolygon', 'IndexToDirect', 'Materials', { t: 'i', a: pmat }),
+      N('Layer', [0], [N('Version', [100]), ...['LayerElementNormal', 'LayerElementColor', 'LayerElementUV', 'LayerElementMaterial'].map(t => N('LayerElement', [], [N('Type', [t]), N('TypedIndex', [0])]))])]));
+    objs.push(N('Model', [mid, x.name + SEP + 'Model', 'Mesh'], [N('Version', [232]), N('Properties70', [], [P70('Lcl Scaling', 'Lcl Scaling', '', 'A', F(1), F(1), F(1))]),
+      N('Shading', [true]), N('Culling', ['CullingOff'])]));
+    conns.push(N('C', ['OO', mid, 0n]), N('C', ['OO', gid, mid]));
+    for (const g of x.groups) conns.push(N('C', ['OO', matIds.get(g.name), mid]));
+    counts.Model++; counts.Geometry++;
+    if (x.skin) skinned.push([x, gid, mid]);
+  }
+  Object.assign(counts, { NodeAttribute: 0, Deformer: 0, Pose: 0, AnimationStack: 0, AnimationLayer: 0, AnimationCurveNode: 0, AnimationCurve: 0 });
+  const stacks = new Map(), m16 = M => [0, 1, 2, 3].flatMap(c => [0, 1, 2, 3].map(r => M[r * 4 + c]));
+  for (const [x, gid, mid] of skinned) {
+    const sk = x.skin, nb = sk.names.length, boneIds = [];
+    for (let b = 0; b < nb; b++) {
+      const aid = id(), bid = id(); boneIds.push(bid);
+      objs.push(N('NodeAttribute', [aid, sk.names[b] + SEP + 'NodeAttribute', 'LimbNode'], [N('Properties70', [], [P70('Size', 'double', 'Number', '', F(10))]), N('TypeFlags', ['Skeleton'])]));
+      objs.push(N('Model', [bid, sk.names[b] + SEP + 'Model', 'LimbNode'], [N('Version', [232]), N('Properties70', [], [
+        P70('Lcl Translation', 'Lcl Translation', '', 'A', ...sk.bind_t[b].map(F)), P70('Lcl Rotation', 'Lcl Rotation', '', 'A', ...eulerXYZ(sk.bind_q[b]).map(F)),
+        P70('Lcl Scaling', 'Lcl Scaling', '', 'A', F(1), F(1), F(1))]), N('Shading', [true]), N('Culling', ['CullingOff'])]));
+      conns.push(N('C', ['OO', aid, bid])); counts.NodeAttribute++; counts.Model++;
+    }
+    sk.parents.forEach((p, b) => conns.push(N('C', ['OO', boneIds[b], p >= 0 ? boneIds[p] : 0n])));
+    const skid = id(); objs.push(N('Deformer', [skid, x.name + SEP + 'Deformer', 'Skin'], [N('Version', [101]), N('Link_DeformAcuracy', [F(50)])]));
+    conns.push(N('C', ['OO', skid, gid])); counts.Deformer++;
+    const per = sk.names.map(() => [[], []]);
+    sk.joints.forEach((j, v) => j.forEach((jj, k) => { const w = sk.weights[v][k]; if (w > 0) { per[jj][0].push(v); per[jj][1].push(w); } }));
+    for (let b = 0; b < nb; b++) {
+      const cid = id();
+      objs.push(N('Deformer', [cid, sk.names[b] + SEP + 'SubDeformer', 'Cluster'], [N('Version', [100]), N('UserData', ['', '']),
+        N('Indexes', [{ t: 'i', a: per[b][0] }]), N('Weights', [{ t: 'd', a: per[b][1] }]),
+        N('Transform', [{ t: 'd', a: m16(sk.inv_bind[b]) }]), N('TransformLink', [{ t: 'd', a: m16(sk.bind_world[b]) }])]));
+      conns.push(N('C', ['OO', cid, skid]), N('C', ['OO', boneIds[b], cid])); counts.Deformer++;
+    }
+    const pid = id(), ident = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+    objs.push(N('Pose', [pid, x.name + '_BindPose' + SEP + 'Pose', 'BindPose'], [N('Type', ['BindPose']), N('Version', [100]), N('NbPoseNodes', [nb + 1]),
+      N('PoseNode', [], [N('Node', [mid]), N('Matrix', [{ t: 'd', a: ident }])]),
+      ...boneIds.map((bid, b) => N('PoseNode', [], [N('Node', [bid]), N('Matrix', [{ t: 'd', a: m16(sk.bind_world[b]) }])]))]));
+    counts.Pose++;
+    for (const clip of sk.clips) {
+      const nf = clip.t.length;
+      if (!stacks.has(clip.name)) {
+        const stid = id(), lid = id(), stop = BigInt(Math.round((nf - 1) * Number(KT) / FPS));
+        objs.push(N('AnimationStack', [stid, clip.name + SEP + 'AnimStack', ''], [N('Properties70', [], [P70('LocalStart', 'KTime', 'Time', '', 0n), P70('LocalStop', 'KTime', 'Time', '', stop),
+          P70('ReferenceStart', 'KTime', 'Time', '', 0n), P70('ReferenceStop', 'KTime', 'Time', '', stop)])]));
+        objs.push(N('AnimationLayer', [lid, 'BaseLayer' + SEP + 'AnimLayer', '']));
+        conns.push(N('C', ['OO', lid, stid])); stacks.set(clip.name, lid); counts.AnimationStack++; counts.AnimationLayer++;
+      }
+      const lid = stacks.get(clip.name), times = Array.from({ length: nf }, (_, f) => BigInt(Math.round(f * Number(KT) / FPS)));
+      for (let b = 0; b < nb; b++) {
+        const eul = [];
+        for (let f = 0; f < nf; f++) { const e = eulerXYZ(clip.q[f][b]); eul.push(eul.length ? e.map((v, k) => v + 360 * Math.round((eul[eul.length - 1][k] - v) / 360)) : e); }
+        for (const [prop, vals] of [['Lcl Translation', clip.t.map(fr => fr[b])], ['Lcl Rotation', eul]]) {
+          const cnid = id();
+          objs.push(N('AnimationCurveNode', [cnid, (prop === 'Lcl Translation' ? 'T' : 'R') + SEP + 'AnimCurveNode', ''], [N('Properties70', [], [0, 1, 2].map(k => P70('d|' + 'XYZ'[k], 'Number', '', 'A', F(vals[0][k]))))]));
+          conns.push(N('C', ['OO', cnid, lid]), N('C', ['OP', cnid, boneIds[b], prop])); counts.AnimationCurveNode++;
+          for (let k = 0; k < 3; k++) {
+            const acid = id();
+            objs.push(N('AnimationCurve', [acid, SEP + 'AnimCurve', ''], [N('Default', [F(vals[0][k])]), N('KeyVer', [4009]), N('KeyTime', [{ t: 'l', a: times }]),
+              N('KeyValueFloat', [{ t: 'f', a: vals.map(v => v[k]) }]), N('KeyAttrFlags', [{ t: 'i', a: [4] }]), N('KeyAttrDataFloat', [{ t: 'f', a: [0, 0, 0, 0] }]), N('KeyAttrRefCount', [{ t: 'i', a: [nf] }])]));
+            conns.push(N('C', ['OP', acid, cnid, 'd|' + 'XYZ'[k]])); counts.AnimationCurve++;
+          }
+        }
+      }
+    }
+  }
+  const defs = [N('Version', [100]), N('Count', [Object.values(counts).reduce((a, b) => a + b, 0) + 1]), N('ObjectType', ['GlobalSettings'], [N('Count', [1])])];
+  for (const [k, v] of Object.entries(counts)) if (v) defs.push(N('ObjectType', [k], [N('Count', [v])]));
+  const gs = N('GlobalSettings', [], [N('Version', [1000]), N('Properties70', [], [
+    ...[['UpAxis', 1], ['UpAxisSign', 1], ['FrontAxis', 2], ['FrontAxisSign', 1], ['CoordAxis', 0], ['CoordAxisSign', 1]].map(([k, v]) => P70(k, 'int', 'Integer', '', v)),
+    P70('UnitScaleFactor', 'double', 'Number', '', F(100)), P70('TimeMode', 'enum', '', '', 6), P70('CustomFrameRate', 'double', 'Number', '', F(FPS))])]);
+  const top = [N('FBXHeaderExtension', [], [N('FBXHeaderVersion', [1003]), N('FBXVersion', [7400]), N('Creator', ['Code K-On! Model Editor'])]), gs,
+    N('Documents', [], [N('Count', [1])]), N('References'), N('Definitions', [], defs), N('Objects', [], objs), N('Connections', [], conns)];
+  const head = concat([enc.encode('Kaydara FBX Binary  '), new Uint8Array([0, 0x1a, 0, 0xE8, 0x1C, 0, 0])]);
+  const parts = [head]; let cur = head.length;
+  for (const n of top) { const b = fbxNode(n, cur); parts.push(b); cur += b.length; }
+  parts.push(new Uint8Array(13)); cur += 13;
+  const footer1 = Uint8Array.from([0xfa, 0xbc, 0xab, 0x09, 0xd0, 0xc8, 0xd4, 0x66, 0xb1, 0x76, 0xfb, 0x83, 0x1c, 0xf7, 0x26, 0x7e]);
+  const pad = ((16 - (cur + 16) % 16) % 16) || 16;
+  const tail = new Uint8Array(4 + pad + 4 + 120 + 16); new DataView(tail.buffer).setUint32(4 + pad, 7400, true);
+  tail.set([0xf8, 0x5a, 0x8c, 0x6a, 0xde, 0xf5, 0xd9, 0x7e, 0xec, 0xe9, 0x0c, 0xe3, 0x75, 0x8f, 0x29, 0x0b], 4 + pad + 4 + 120);
+  parts.push(footer1, tail);
+  return [[scene.name + '.fbx', concat(parts)]];
+}
+
+// ------------------------------------------------------------------ ZIP (stored)
+const CRC = (() => { const t = new Uint32Array(256); for (let i = 0; i < 256; i++) { let c = i; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[i] = c >>> 0; } return t; })();
+function crc32(u8) { let c = 0xFFFFFFFF; for (let i = 0; i < u8.length; i++) c = CRC[(c ^ u8[i]) & 255] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; }
+function zip(files) {
+  const parts = [], central = []; let off = 0;
+  for (const [name, data] of files) {
+    const nb = enc.encode(name), crc = crc32(data), h = new DataView(new ArrayBuffer(30));
+    h.setUint32(0, 0x04034b50, true); h.setUint16(4, 20, true); h.setUint16(8, 0, true); h.setUint32(14, crc, true);
+    h.setUint32(18, data.length, true); h.setUint32(22, data.length, true); h.setUint16(26, nb.length, true);
+    parts.push(new Uint8Array(h.buffer), nb, data);
+    const c = new DataView(new ArrayBuffer(46));
+    c.setUint32(0, 0x02014b50, true); c.setUint16(4, 20, true); c.setUint16(6, 20, true); c.setUint32(16, crc, true);
+    c.setUint32(20, data.length, true); c.setUint32(24, data.length, true); c.setUint16(28, nb.length, true); c.setUint32(42, off, true);
+    central.push(new Uint8Array(c.buffer), nb); off += 30 + nb.length + data.length;
+  }
+  const cd = concat(central), e = new DataView(new ArrayBuffer(22));
+  e.setUint32(0, 0x06054b50, true); e.setUint16(8, files.length, true); e.setUint16(10, files.length, true); e.setUint32(12, cd.length, true); e.setUint32(16, off, true);
+  return concat([...parts, cd, new Uint8Array(e.buffer)]);
+}
+function concat(arrs) { let n = 0; for (const a of arrs) n += a.length; const o = new Uint8Array(n); let p = 0; for (const a of arrs) { o.set(a, p); p += a.length; } return o; }
+
+async function exportScene(scene, fmt, png) {
+  switch (fmt) {
+    case 'glb': return gltf(scene, png, true);
+    case 'gltf': return gltf(scene, png, false);
+    case 'fbx': return fbx(scene, png);
+    case 'dae': return dae(scene, png);
+    case 'smd': return smd(scene, png);
+    case 'obj': return obj(scene, png);
+  }
+  throw new Error('Unknown format ' + fmt);
+}
+G.CodeKExport = { exportScene, zip, build, crc32, concat };
+})(typeof globalThis !== 'undefined' ? globalThis : window);
+
+</script>
+<script>
+{
+const K = CodeK, X = CodeKExport, $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+const msg = t => { $('msg').textContent = t; };
+
+// ------------------------------------------------------------ state
+const S = { files: [], levels: [], cur: null, mode: 'obj', selMesh: -1, selVerts: [], selTex: -1, undo: [], redo: [] };
+const anim = { clip: -1, frame: 0, playing: false, last: 0 };
+// cur = {level:{name,bytes,parsed}, tin:{...}, gfx:{...}, scene}
+
+// ------------------------------------------------------------ three setup
+const canvas = $('view'), frame = $('frame');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: false });
+renderer.setPixelRatio(Math.min(2, devicePixelRatio));
+renderer.outputEncoding = THREE.sRGBEncoding;
+renderer.setClearColor(0x1e1b3f);
+const scene3 = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(50, 1, 0.01, 500);
+camera.position.set(-6, 3, 4);
+const orbit = new THREE.OrbitControls(camera, canvas);
+orbit.enableDamping = true;
+const gizmo = new THREE.TransformControls(camera, canvas);
+gizmo.setSize(0.8);
+gizmo.addEventListener('dragging-changed', e => { orbit.enabled = !e.value; if (e.value) beginGizmo(); else endGizmo(); });
+gizmo.addEventListener('objectChange', onGizmo);
+scene3.add(gizmo);
+const grid = new THREE.GridHelper(20, 20, 0x4fd0e0, 0x3a3670); grid.material.opacity = 0.45; grid.material.transparent = true;
+scene3.add(grid);
+const root = new THREE.Group(); scene3.add(root);
+const pivot = new THREE.Object3D(); scene3.add(pivot);
+let objs = [], normalHelpers = [], points = null, selPoints = null, texCache = [];
+
+function resize() {
+  const r = frame.getBoundingClientRect();
+  renderer.setSize(r.width, r.height, false); camera.aspect = r.width / Math.max(1, r.height); camera.updateProjectionMatrix();
+}
+new ResizeObserver(resize).observe(frame);
+(function loop(now) { requestAnimationFrame(loop); if (typeof tickAnim === 'function') tickAnim(now || 0); orbit.update(); renderer.render(scene3, camera); })();
+
+// ------------------------------------------------------------ file intake
+async function readFiles(list) {
+  for (const f of list) {
+    const bytes = new Uint8Array(await f.arrayBuffer());
+    const kind = K.sniff(f.name, bytes);
+    if (kind === 'unknown') { msg(`Skipped ${f.name}: not a level, tin, gfx file or character pack.`); continue; }
+    try {
+      const e = { name: f.name, bytes, kind };
+      if (kind === 'level') e.parsed = K.parseLevel(bytes);
+      if (kind === 'fmdx') e.parsed = K.NJ.parse(bytes);
+      if (kind === 'tin') e.parsed = K.parseTin(bytes);
+      if (kind === 'gfx') { const L = K.loadBytes(bytes); e.size = L.data.length; e.le = L.le; }
+      S.files = S.files.filter(x => x.name !== f.name); S.files.push(e);
+    } catch (err) { msg(`Could not read ${f.name}: ${err.message}`); }
+  }
+  pairUp();
+}
+function pairUp() {
+  const levels = S.files.filter(f => f.kind === 'level' || f.kind === 'fmdx'), tins = S.files.filter(f => f.kind === 'tin'), gfxs = S.files.filter(f => f.kind === 'gfx');
+  const base = n => n.replace(/\.[^.]+$/, '').toLowerCase();
+  S.levels = levels.map(lv => {
+    if (lv.kind === 'fmdx') return { level: lv, tin: null, gfx: null, fmdx: true };
+    const plat = lv.parsed.platform, b = base(lv.name);
+    const tin = tins.find(t => t.parsed.platform === plat && base(t.name).replace(/tin$/, '') === b) || tins.find(t => t.parsed.platform === plat);
+    let gfx = null;
+    if (tin) { const need = Math.max(0, ...tin.parsed.textures.map(t => t.offset + t.size)); gfx = gfxs.find(g => g.size === need && g.le === tin.parsed.le); }
+    return { level: lv, tin, gfx };
+  });
+  if (!S.levels.length && tins.length) {   // textures only
+    const tin = tins[0], need = Math.max(0, ...tin.parsed.textures.map(t => t.offset + t.size));
+    S.levels = [{ level: null, tin, gfx: gfxs.find(g => g.size === need) }];
+  }
+  if (S.levels.length) activate(S.levels.length - 1); else renderFiles();
+}
+
+function activate(i) {
+  const L = S.levels[i]; S.cur = L; S.undo = []; S.redo = []; S.selMesh = -1; S.selVerts = []; S.selTex = -1;
+  if (L.gfx && L.tin && !L.gfx.parsed) L.gfx.parsed = K.parseGfx(L.gfx.bytes, L.tin.parsed);
+  const tin = L.tin && L.tin.parsed, gfx = L.gfx && L.gfx.parsed;
+  L.scene = {
+    name: (L.level ? L.level.name : L.tin.name).replace(/\./g, '_'),
+    meshes: L.level ? L.level.parsed.meshes : [],
+    textures: L.fmdx ? L.level.parsed.textures : gfx ? gfx.textures : [],
+    materialTexture: L.fmdx ? (m => { const x = L.level.parsed.materials[m]; return x && x.texture >= 0 ? x.texture : null; })
+      : (m => tin && m < tin.materials.length && gfx && tin.materials[m].texture < gfx.textures.length ? tin.materials[m].texture : null)
+  };
+  buildTextures(); buildScene(); renderFiles(); renderObjects(); renderMaterials(); renderTextures(); inspectNone(); frameAll('char'); setupAnim();
+  $('empty').hidden = !!L.level; $('save').disabled = false; $('exportBtn').disabled = !L.level; updUndo();
+  const p = L.level ? L.level.parsed : null;
+  $('stat').textContent = p ? `${K.PLATFORM[p.platform] || p.platform} · ${p.chunks.map(c => c.tag).join(' ')}` : 'Textures only';
+  $('platTag').textContent = p ? K.PLATFORM[p.platform] : (tin ? K.PLATFORM[tin.platform] : '');
+  msg(L.level ? `Loaded ${L.level.name}: ${L.scene.meshes.length} objects, ${L.scene.textures.length} textures.` : 'Loaded textures.');
+}
+
+function renderFiles() {
+  const L = S.cur;
+  if (!L) { $('files').textContent = 'Nothing loaded yet.'; return; }
+  const row = (lab, f) => `<div>${lab}: ${f ? `<b>${esc(f.name)}</b>` : '<i>missing</i>'}</div>`;
+  $('files').innerHTML = L.fmdx ? row('Character pack', L.level) + `<div>${L.level.parsed.entries.length} files: models, node names and textures inside</div>`
+    : row('Level', L.level) + row('Texture directory', L.tin) + row('Texture bank', L.gfx);
+  $('levelPick').innerHTML = S.levels.length > 1 ? `<label class="mat-row"><span>Level</span><select id="lvSel">${S.levels.map((l, i) =>
+    `<option value="${i}" ${l === L ? 'selected' : ''}>${esc(l.level ? l.level.name : l.tin.name)} (${K.PLATFORM[(l.level || l.tin).parsed.platform]})</option>`).join('')}</select></label>` : '';
+  const sel = $('lvSel'); if (sel) sel.onchange = () => activate(+sel.value);
+}
+
+// ------------------------------------------------------------ textures & materials
+function buildTextures() {
+  texCache.forEach(t => t.dispose());
+  texCache = S.cur.scene.textures.map(t => makeTex(t));
+}
+function makeTex(t) {
+  const tx = new THREE.DataTexture(new Uint8Array(t.rgba.buffer.slice(0)), t.width, t.height, THREE.RGBAFormat);
+  tx.flipY = false; tx.wrapS = tx.wrapT = THREE.RepeatWrapping; tx.encoding = THREE.sRGBEncoding;
+  tx.magFilter = THREE.LinearFilter; tx.minFilter = THREE.LinearMipmapLinearFilter; tx.generateMipmaps = true; tx.needsUpdate = true;
+  return tx;
+}
+function makeMaterial(mid) {
+  const ti = S.cur.scene.materialTexture(mid);
+  return new THREE.MeshBasicMaterial({ map: $('tTex').checked && ti != null ? texCache[ti] : null, color: ti == null ? 0x9fb7c4 : 0xffffff,
+    vertexColors: $('tCol').checked, wireframe: $('tWire').checked, side: THREE.DoubleSide, alphaTest: 0.25 });
+}
+
+// ------------------------------------------------------------ scene build
+const conv = m => [1, 1, 1];   // game space is right-handed Y-up: shown as is (see exporters)
+function meshGeometry(m) {
+  const s = m.scale, n = m.P.length, g = new THREE.BufferGeometry(), c = conv(m);
+  const pos = new Float32Array(n * 3), nrm = new Float32Array(n * 3), uv = new Float32Array(n * 2), col = new Float32Array(n * 4);
+  for (let i = 0; i < n; i++) {
+    const p = m.P[i], q = m.N[i] || [0, 1, 0];
+    pos.set([p[0] * s * c[0], p[1] * s * c[1], p[2] * s * c[2]], i * 3); nrm.set([q[0] * c[0], q[1] * c[1], q[2] * c[2]], i * 3);
+    uv.set([m.UV[i][0], 1 + m.UV[i][1]], i * 2); col.set([m.C[i][0] / 255, m.C[i][1] / 255, m.C[i][2] / 255, 1], i * 4);
+  }
+  g.setAttribute('position', new THREE.BufferAttribute(pos, 3)); g.setAttribute('normal', new THREE.BufferAttribute(nrm, 3));
+  g.setAttribute('uv', new THREE.BufferAttribute(uv, 2)); g.setAttribute('color', new THREE.BufferAttribute(col, 4));
+  const tris = m.T.slice().sort((a, b) => a[3] - b[3]), idx = [], mats = [];
+  let start = 0;
+  tris.forEach((t, i) => {
+    idx.push(t[0], t[2], t[1]);          // clockwise game fronts -> counter-clockwise
+    if (i === tris.length - 1 || tris[i + 1][3] !== t[3]) { g.addGroup(start * 3, (i - start + 1) * 3, mats.length); mats.push(t[3]); start = i + 1; }
+  });
+  g.setIndex(idx); g.computeBoundingSphere();
+  return { g, mats };
+}
+function buildScene() {
+  for (const o of objs) { o.geometry.dispose(); [].concat(o.material).forEach(m => m.dispose()); root.remove(o); }
+  objs = [];
+  S.cur.scene.meshes.forEach((m, i) => {
+    if (m._seen === undefined) { m._seen = true; if (/_WIRE/i.test(m.name)) m.hidden = true; }   // devirtualise-effect copy (*_WIRE, *_WIREFRA, *_WIREFR)
+    const { g, mats } = meshGeometry(m);
+    const o = new THREE.Mesh(g, mats.map(makeMaterial)); o.userData = { i, mats }; o.visible = !m.hidden;
+    root.add(o); objs.push(o);
+  });
+  refreshHelpers();
+}
+function refreshMesh(i) {
+  const m = S.cur.scene.meshes[i], o = objs[i], s = m.scale, g = o.geometry, c = conv(m);
+  const pos = g.attributes.position.array, nrm = g.attributes.normal.array, uv = g.attributes.uv.array, col = g.attributes.color.array;
+  m.P.forEach((p, k) => {
+    const q = m.N[k] || [0, 1, 0];
+    pos.set([p[0] * s * c[0], p[1] * s * c[1], p[2] * s * c[2]], k * 3); nrm.set([q[0] * c[0], q[1] * c[1], q[2] * c[2]], k * 3);
+    uv.set([m.UV[k][0], 1 + m.UV[k][1]], k * 2); col.set([m.C[k][0] / 255, m.C[k][1] / 255, m.C[k][2] / 255, 1], k * 4);
+  });
+  for (const a of ['position', 'normal', 'uv', 'color']) g.attributes[a].needsUpdate = true;
+  g.computeBoundingSphere(); refreshHelpers(); if (S.mode === 'vert') showPoints();
+}
+function refreshMaterials() {
+  for (const o of objs) { [].concat(o.material).forEach(m => m.dispose()); o.material = o.userData.mats.map(makeMaterial); }
+}
+function refreshHelpers() {
+  normalHelpers.forEach(h => { scene3.remove(h); h.geometry.dispose(); }); normalHelpers = [];
+  if (!$('tNrm').checked) return;
+  for (const o of objs) if (o.visible) { const h = new THREE.VertexNormalsHelper(o, 0.15, 0xffc14d); scene3.add(h); normalHelpers.push(h); }
+}
+function frameAll(focus) {
+  const box = new THREE.Box3();
+  const pick = focus === 'char' ? objs.filter(o => o.visible && S.cur.scene.meshes[o.userData.i].skin) : [];
+  (pick.length ? pick : objs).forEach(o => { if (o.visible) box.expandByObject(o); });
+  if (box.isEmpty()) return;
+  const c = box.getCenter(new THREE.Vector3()), r = box.getSize(new THREE.Vector3()).length() / 2 || 1;
+  // look at what the scene is built to be seen from: characters face +Z, HUD panels face +X
+  const ms = S.cur.scene.meshes, hudOnly = ms.some(m => m.space === 'screen') && !ms.some(m => m.skin);
+  const dir = hudOnly ? new THREE.Vector3(1, 0.12, 0) : new THREE.Vector3(0, 0.18, 1);
+  orbit.target.copy(c); camera.position.copy(c).add(dir.normalize().multiplyScalar(r / Math.sin(camera.fov * Math.PI / 360) * 1.05));
+  camera.near = r / 100; camera.far = r * 100; camera.updateProjectionMatrix();
+  if (!pick.length) grid.position.y = box.min.y;
+}
+
+// ------------------------------------------------------------ side panels
+function renderObjects() {
+  const ms = S.cur.scene.meshes;
+  $('objCount').textContent = ms.length ? ms.length + ' total' : '';
+  $('objList').innerHTML = ms.map((m, i) => `<li data-i="${i}" class="${i === S.selMesh ? 'on' : ''}"><input type="checkbox" ${m.hidden ? '' : 'checked'} aria-label="Show ${esc(m.name)}">
+    <span>${esc(m.name)}</span><span class="meta">${m.kind === 'world' ? 'world' : 'object'} · ${m.T.length} tris</span></li>`).join('') || '<li class="files">No geometry in this set.</li>';
+}
+$('objList').addEventListener('click', e => {
+  const li = e.target.closest('li[data-i]'); if (!li) return; const i = +li.dataset.i;
+  if (e.target.matches('input')) { S.cur.scene.meshes[i].hidden = !e.target.checked; objs[i].visible = e.target.checked; refreshHelpers(); return; }
+  selectMesh(i);
+});
+function renderMaterials() {
+  const tin = S.cur.tin && S.cur.tin.parsed, n = S.cur.scene.textures.length;
+  if (S.cur.fmdx) {
+    $('matList').innerHTML = S.cur.level.parsed.materials.map((m, i) => `<div class="mat-row"><span>mat${String(i).padStart(2, '0')}</span><span>${esc(m.texName || 'no texture')}</span></div>`).join('');
+    return;
+  }
+  if (!tin) { $('matList').textContent = 'Load a tin file to see materials.'; return; }
+  const used = new Set(S.cur.scene.meshes.flatMap(m => m.T.map(t => t[3])));
+  $('matList').innerHTML = tin.materials.map((m, i) => `<label class="mat-row"><span>mat${String(i).padStart(2, '0')}${used.has(i) ? '' : ' (unused)'}</span>
+    <select data-m="${i}">${Array.from({ length: Math.max(n, m.texture + 1) }, (_, t) => `<option value="${t}" ${t === m.texture ? 'selected' : ''}>tex${String(t).padStart(2, '0')}</option>`).join('')}</select></label>`).join('');
+}
+$('matList').addEventListener('change', e => {
+  const s = e.target.closest('select[data-m]'); if (!s) return;
+  const m = S.cur.tin.parsed.materials[+s.dataset.m], before = m.texture;
+  m.texture = +s.value; S.cur.tinDirty = true;
+  pushUndo({ type: 'mat', m, before, after: m.texture }); refreshMaterials(); msg(`mat${s.dataset.m} now uses tex${String(m.texture).padStart(2, '0')}.`);
+});
+function renderTextures() {
+  const ts = S.cur.scene.textures;
+  $('texCount').textContent = ts.length ? ts.length + ' total' : '';
+  $('texGrid').innerHTML = ts.map((t, i) => `<button data-t="${i}" class="${i === S.selTex ? 'on' : ''}" title="${esc(t.name)} ${t.width}×${t.height}"><canvas width="${t.width}" height="${t.height}"></canvas><span>${i}</span></button>`).join('');
+  ts.forEach((t, i) => paintCanvas($('texGrid').children[i].firstChild, t));
+}
+function paintCanvas(cv, t) { cv.width = t.width; cv.height = t.height; cv.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(t.rgba), t.width, t.height), 0, 0); }
+$('texGrid').addEventListener('click', e => { const b = e.target.closest('button[data-t]'); if (b) inspectTexture(+b.dataset.t); });
+
+// ------------------------------------------------------------ inspector
+function inspectNone() { $('insp').innerHTML = '<h2>Inspector</h2><p>Select an object, a vertex or a texture to see and edit its data.</p>'; }
+function selectMesh(i) {
+  S.selMesh = i; S.selVerts = []; S.selTex = -1; gizmo.detach();
+  renderObjects(); renderTextures();
+  objs.forEach((o, k) => [].concat(o.material).forEach(m => { m.color.setHex(k === i ? 0xc8f4ff : (S.cur.scene.materialTexture(o.userData.mats[0]) == null ? 0x9fb7c4 : 0xffffff)); }));
+  if (S.mode === 'vert') showPoints();
+  inspectMesh();
+}
+function inspectMesh() {
+  const m = S.cur.scene.meshes[S.selMesh]; if (!m) return inspectNone();
+  const mats = [...new Set(m.T.map(t => t[3]))];
+  $('insp').innerHTML = `<h2>${esc(m.name)}</h2>
+  <dl class="kv"><dt>Kind</dt><dd>${m.kind === 'world' ? 'World mesh (MWLD)' : 'Dynamic object (DYNO)'}</dd><dt>Encoding</dt><dd>${esc(m.source)}</dd>
+  <dt>Vertices</dt><dd>${m.P.length}</dd><dt>Triangles</dt><dd>${m.T.length}</dd><dt>Materials</dt><dd>${mats.map(x => 'mat' + String(x).padStart(2, '0')).join(', ')}</dd>
+  <dt>Unit</dt><dd>${m.kind === 'world' ? '256 per metre' : '4096 per metre (4.12 fixed)'}</dd>
+  <dt>Space</dt><dd>${m.space === 'screen' ? 'HUD panel, faces +X' : 'Right-handed, Y up'}</dd>
+  ${m.skin ? `<dt>Skeleton</dt><dd>${m.skin.parents.length} bones, ${m.skin.clips.length} clips</dd>` : ''}</dl>
+  <h2>Move all vertices <small>game units</small></h2>
+  <div class="fields"><label>X<input type="number" id="dx" value="0"></label><label>Y (up)<input type="number" id="dy" value="0"></label><label>Z<input type="number" id="dz" value="0"></label></div>
+  <div class="row"><button class="btn" id="doMove">Move</button></div>
+  <h2>Scale <small>percent, about the centre</small></h2>
+  <div class="fields two"><label>Scale<input type="number" id="sc" value="100"></label></div>
+  <div class="row"><button class="btn" id="doScale">Scale</button><button class="btn" id="doRot">Rotate 90° around up</button></div>
+  <h2>Vertex colour</h2>
+  <div class="fields two"><label>Colour<input type="color" class="swatch" id="vcAll" value="#ffffff"></label><label>Alpha<input type="number" id="vaAll" min="0" max="255" value="255"></label></div>
+  <div class="row"><button class="btn" id="doTint">Set on all vertices</button></div>
+  <p>Edits are written back into the same vertex records on save, so vertex and triangle counts stay fixed.</p>`;
+  const nums = id => +$(id).value || 0;
+  $('doMove').onclick = () => editMesh('Move', p => [p[0] + nums('dx'), p[1] + nums('dy'), p[2] + nums('dz')]);
+  $('doScale').onclick = () => { const k = nums('sc') / 100, c = centre(m); editMesh('Scale', p => p.map((v, a) => c[a] + (v - c[a]) * k)); };
+  $('doRot').onclick = () => { const c = centre(m); editMesh('Rotate', p => [c[0] - (p[2] - c[2]), p[1], c[2] + (p[0] - c[0])], n => [-n[2], n[1], n[0]]); };
+  $('doTint').onclick = () => { const h = $('vcAll').value, a = Math.max(0, Math.min(255, nums('vaAll'))); const c = [1, 3, 5].map(k => parseInt(h.substr(k, 2), 16)).concat(a);
+    record(S.selMesh); m.C = m.C.map(() => c.slice()); refreshMesh(S.selMesh); msg('Vertex colour set on ' + m.name + '.'); };
+}
+const centre = m => [0, 1, 2].map(a => (Math.min(...m.P.map(p => p[a])) + Math.max(...m.P.map(p => p[a]))) / 2);
+function editMesh(label, fp, fn) {
+  const m = S.cur.scene.meshes[S.selMesh]; record(S.selMesh);
+  m.P = m.P.map(p => m.skin ? fp(p) : fp(p).map(Math.round)); if (fn) m.N = m.N.map(n => fn(n));
+  refreshMesh(S.selMesh); msg(`${label} applied to ${m.name}.`);
+}
+function inspectVerts() {
+  const m = S.cur.scene.meshes[S.selMesh];
+  if (!m || !S.selVerts.length) { inspectMesh(); return; }
+  if (S.selVerts.length > 1) {
+    $('insp').innerHTML = `<h2>${S.selVerts.length} vertices</h2><p>Drag the gizmo to move them together. Shift-click adds or removes a vertex.</p>`; return;
+  }
+  const i = S.selVerts[0], p = m.P[i], uv = m.UV[i], c = m.C[i], n = m.N[i];
+  const hex = '#' + c.slice(0, 3).map(v => v.toString(16).padStart(2, '0')).join('');
+  $('insp').innerHTML = `<h2>Vertex ${i} <small>${esc(m.name)}</small></h2>
+  <h2>Position <small>game units, Y up${m.skin ? ', bind pose' : ''}</small></h2>
+  <div class="fields">${['X', 'Y', 'Z'].map((a, k) => `<label>${a}<input type="number" step="1" data-p="${k}" value="${p[k]}"></label>`).join('')}</div>
+  <h2>UV <small>v runs −1 (top) to 0</small></h2>
+  <div class="fields two">${['U', 'V'].map((a, k) => `<label>${a}<input type="number" step="0.01" data-u="${k}" value="${+uv[k].toFixed(4)}"></label>`).join('')}</div>
+  <h2>Colour</h2>
+  <div class="fields two"><label>RGB<input type="color" class="swatch" id="vc" value="${hex}"></label><label>Alpha<input type="number" min="0" max="255" id="va" value="${c[3]}"></label></div>
+  <h2>Normal</h2>
+  <div class="fields">${['X', 'Y', 'Z'].map((a, k) => `<label>${a}<input type="number" step="0.01" data-n="${k}" value="${+n[k].toFixed(3)}"></label>`).join('')}</div>
+  <dl class="kv"><dt>Stored copies</dt><dd>${m.recs[i].map(r => r.enc).join(' + ') || 'none'}</dd>
+  ${m.skin ? (() => { const v = m.skin.sv[i]; return `<dt>Weights</dt><dd>Bone${String(v[2]).padStart(2, '0')} ${(v[3] === 255 ? 100 : v[4] / (v[4] + v[5]) * 100).toFixed(0)}%${v[3] !== 255 ? `, Bone${String(v[3]).padStart(2, '0')} ${(v[5] / (v[4] + v[5]) * 100).toFixed(0)}%` : ''}</dd>`; })() : ''}</dl>`;
+  $('insp').oninput = null;
+  $('insp').onchange = e => {
+    const t = e.target; record(S.selMesh);
+    if (t.dataset.p !== undefined) m.P[i][+t.dataset.p] = m.skin ? +t.value : Math.round(+t.value);
+    else if (t.dataset.u !== undefined) m.UV[i][+t.dataset.u] = +t.value;
+    else if (t.dataset.n !== undefined) { m.N[i][+t.dataset.n] = +t.value; }
+    else if (t.id === 'vc') { const h = t.value; m.C[i] = [1, 3, 5].map(k => parseInt(h.substr(k, 2), 16)).concat(m.C[i][3]); }
+    else if (t.id === 'va') m.C[i][3] = Math.max(0, Math.min(255, +t.value | 0));
+    refreshMesh(S.selMesh); placePivot();
+  };
+}
+function inspectTexture(i) {
+  S.selTex = i; renderTextures();
+  const t = S.cur.scene.textures[i], L = t.layout, users = (S.cur.fmdx ? S.cur.level.parsed.materials : S.cur.tin ? S.cur.tin.parsed.materials : []).map((m, k) => m.texture === i ? 'mat' + String(k).padStart(2, '0') : null).filter(Boolean);
+  if (t.uvr) { inspectUvr(i, t, users); return; }
+  const fmt = (t.format & 0xF) === 1 ? (S.cur.tin.parsed.platform === 4 ? 'CMPR (DXT1)' + (L.gxAlpha ? ' + alpha chain' : '') : '8-bit palette') : (S.cur.tin.parsed.platform === 4 ? 'RGBA8 (tiled)' : 'RGBA32');
+  $('insp').innerHTML = `<h2>${esc(t.name)}</h2><canvas class="preview" id="tp"></canvas>
+  <dl class="kv"><dt>Size</dt><dd>${t.width} × ${t.height}</dd><dt>Format</dt><dd>${fmt} (0x${t.format.toString(16)})</dd><dt>Mip levels</dt><dd>${L.mips}</dd>
+  <dt>Bank offset</dt><dd>0x${t.offset.toString(16)}, ${t.size} bytes</dd><dt>Used by</dt><dd>${users.join(', ') || 'no material'}</dd></dl>
+  <div class="row"><button class="btn" id="repl">Replace image</button><button class="btn" id="savePng">Save PNG</button></div>
+  <input type="file" id="replIn" accept="image/*" hidden>
+  <p>A replacement is scaled to ${t.width} × ${t.height} and re-encoded in the original format, mipmaps included, when you save the game files.</p>`;
+  paintCanvas($('tp'), t);
+  $('repl').onclick = () => $('replIn').click();
+  $('replIn').onchange = async e => {
+    const f = e.target.files[0]; if (!f) return;
+    const img = await createImageBitmap(f), cv = document.createElement('canvas'); cv.width = t.width; cv.height = t.height;
+    const cx = cv.getContext('2d'); cx.drawImage(img, 0, 0, t.width, t.height);
+    pushUndo({ type: 'tex', t, i, before: t.rgba, after: cx.getImageData(0, 0, t.width, t.height).data });
+    setTexture(i, S.undo[S.undo.length - 1].after); msg(`${t.name} replaced with ${f.name}.`);
+  };
+  $('savePng').onclick = async () => saveFile(t.name + '.png', await pngOf(t.rgba, t.width, t.height));
+}
+function inspectUvr(i, t, users) {
+  const I = t.info, pf = { 0: 'ABGR1555', 1: 'BGR565', 2: 'ABGR4444', 3: 'ABGR8888' }[I.pf] || I.pf;
+  $('insp').innerHTML = `<h2>${esc(t.name)}</h2><canvas class="preview" id="tp"></canvas>
+  <dl class="kv"><dt>Size</dt><dd>${t.width} × ${t.height}</dd><dt>Format</dt><dd>${I.bits}-bit palette, ${pf} colours${I.swz ? ', PSP swizzled' : ''}</dd>
+  <dt>Stored as</dt><dd>${t.copies.map(c => esc(c.path.split('/').slice(-3).join('/'))).join('<br>')}</dd><dt>Used by</dt><dd>${users.join(', ') || 'no material'}</dd></dl>
+  <div class="row"><button class="btn" id="repl">Replace image</button><button class="btn" id="savePng">Save PNG</button></div>
+  <input type="file" id="replIn" accept="image/*" hidden>
+  <p>A replacement is scaled to ${t.width} × ${t.height} and reduced to ${1 << I.bits} colours, then written into every copy in the pack when you save the game files.</p>`;
+  paintCanvas($('tp'), t);
+  $('repl').onclick = () => $('replIn').click();
+  $('replIn').onchange = async e => {
+    const f = e.target.files[0]; if (!f) return;
+    const img = await createImageBitmap(f), cv = document.createElement('canvas'); cv.width = t.width; cv.height = t.height;
+    const cx = cv.getContext('2d'); cx.drawImage(img, 0, 0, t.width, t.height);
+    pushUndo({ type: 'tex', t, i, before: t.rgba, after: cx.getImageData(0, 0, t.width, t.height).data });
+    setTexture(i, S.undo[S.undo.length - 1].after); msg(`${t.name} replaced with ${f.name}.`);
+  };
+  $('savePng').onclick = async () => saveFile(t.name + '.png', await pngOf(t.rgba, t.width, t.height));
+}
+function setTexture(i, rgba) {
+  const t = S.cur.scene.textures[i]; t.rgba = new Uint8ClampedArray(rgba); t.dirty = true; S.cur.gfxDirty = true;
+  texCache[i].dispose(); texCache[i] = makeTex(t); refreshMaterials(); renderTextures(); if (S.selTex === i) paintCanvas($('tp'), t);
+}
+
+// ------------------------------------------------------------ undo
+function record(mi) {
+  const m = S.cur.scene.meshes[mi];
+  pushUndo({ type: 'mesh', mi, before: { P: m.P.map(x => x.slice()), UV: m.UV.map(x => x.slice()), C: m.C.map(x => x.slice()), N: m.N.map(x => x.slice()) } });
+}
+function pushUndo(u) { S.undo.push(u); if (S.undo.length > 200) S.undo.shift(); S.redo = []; S.cur.dirty = true; updUndo(); }
+function updUndo() { $('undo').disabled = !S.undo.length; $('redo').disabled = !S.redo.length; }
+function swap(u) {
+  if (u.type === 'mesh') {
+    const m = S.cur.scene.meshes[u.mi], now = { P: m.P, UV: m.UV, C: m.C, N: m.N };
+    Object.assign(m, u.before); u.before = now; refreshMesh(u.mi);
+    if (S.selMesh === u.mi) (S.selVerts.length ? (placePivot(), inspectVerts()) : inspectMesh());
+  } else if (u.type === 'mat') { [u.before, u.after] = [u.after, u.before]; u.m.texture = u.after; refreshMaterials(); renderMaterials(); }
+  else if (u.type === 'tex') { [u.before, u.after] = [u.after, u.before]; setTexture(u.i, u.after); }
+}
+function doUndo() { const u = S.undo.pop(); if (!u) return; swap(u); S.redo.push(u); updUndo(); msg('Undone.'); }
+function doRedo() { const u = S.redo.pop(); if (!u) return; swap(u); S.undo.push(u); updUndo(); msg('Redone.'); }
+$('undo').onclick = doUndo; $('redo').onclick = doRedo;
+
+// ------------------------------------------------------------ picking & vertex mode
+function setMode(m) {
+  if (m === 'vert' && anim.clip >= 0) { anim.playing = false; $('play').textContent = 'Play'; setClip(-1); }
+  S.mode = m; $('mObj').setAttribute('aria-pressed', m === 'obj'); $('mVert').setAttribute('aria-pressed', m === 'vert');
+  S.selVerts = []; gizmo.detach();
+  if (m === 'vert') { showPoints(); $('hint').textContent = S.selMesh < 0 ? 'Pick an object first, then click its vertices.' : 'Click a vertex to edit it; Shift-click to add more.'; }
+  else { clearPoints(); $('hint').textContent = ''; if (S.selMesh >= 0) inspectMesh(); }
+}
+$('mObj').onclick = () => setMode('obj'); $('mVert').onclick = () => setMode('vert');
+function clearPoints() { for (const p of [points, selPoints]) if (p) { scene3.remove(p); p.geometry.dispose(); } points = selPoints = null; }
+function showPoints() {
+  clearPoints(); const o = objs[S.selMesh]; if (!o || S.mode !== 'vert') return;
+  const g = new THREE.BufferGeometry(); g.setAttribute('position', o.geometry.attributes.position.clone());
+  points = new THREE.Points(g, new THREE.PointsMaterial({ color: 0x6fe3f1, size: 7, sizeAttenuation: false, depthTest: false })); points.renderOrder = 5; scene3.add(points);
+  const sg = new THREE.BufferGeometry(), arr = new Float32Array(S.selVerts.length * 3);
+  S.selVerts.forEach((v, k) => arr.set(o.geometry.attributes.position.array.subarray(v * 3, v * 3 + 3), k * 3));
+  sg.setAttribute('position', new THREE.BufferAttribute(arr, 3));
+  selPoints = new THREE.Points(sg, new THREE.PointsMaterial({ color: 0xffc14d, size: 11, sizeAttenuation: false, depthTest: false })); selPoints.renderOrder = 6; scene3.add(selPoints);
+}
+const ray = new THREE.Raycaster();
+let downAt = null;
+canvas.addEventListener('pointerdown', e => { downAt = [e.clientX, e.clientY]; });
+canvas.addEventListener('pointerup', e => {
+  if (!downAt || Math.hypot(e.clientX - downAt[0], e.clientY - downAt[1]) > 4 || gizmo.dragging || !S.cur) return;
+  const r = canvas.getBoundingClientRect(), nd = new THREE.Vector2((e.clientX - r.left) / r.width * 2 - 1, -(e.clientY - r.top) / r.height * 2 + 1);
+  if (S.mode === 'vert' && S.selMesh >= 0) {
+    const pa = objs[S.selMesh].geometry.attributes.position, v = new THREE.Vector3(); let best = -1, bd = 14;
+    for (let i = 0; i < pa.count; i++) {
+      v.fromBufferAttribute(pa, i).project(camera);
+      const d = Math.hypot((v.x - nd.x) / 2 * r.width, (v.y - nd.y) / 2 * r.height);
+      if (v.z < 1 && d < bd) { bd = d; best = i; }
+    }
+    if (best < 0) { if (!e.shiftKey) { S.selVerts = []; gizmo.detach(); showPoints(); inspectMesh(); } return; }
+    const m = S.cur.scene.meshes[S.selMesh], key = m.P[best].join(',');
+    const twins = m.P.map((p, i) => p.join(',') === key ? i : -1).filter(i => i >= 0);   // coincident copies move together
+    if (e.shiftKey) { const on = S.selVerts.includes(best); S.selVerts = on ? S.selVerts.filter(x => !twins.includes(x)) : [...new Set([...S.selVerts, ...twins])]; }
+    else S.selVerts = twins;
+    showPoints(); placePivot(); inspectVerts(); return;
+  }
+  ray.setFromCamera(nd, camera);
+  const hit = ray.intersectObjects(objs.filter(o => o.visible), false)[0];
+  if (hit) selectMesh(hit.object.userData.i);
+});
+function placePivot() {
+  if (!S.selVerts.length) { gizmo.detach(); return; }
+  const o = objs[S.selMesh], pa = o.geometry.attributes.position, c = new THREE.Vector3(), v = new THREE.Vector3();
+  S.selVerts.forEach(i => c.add(v.fromBufferAttribute(pa, i))); c.divideScalar(S.selVerts.length);
+  pivot.position.copy(c); gizmo.attach(pivot);
+}
+let gizmoStart = null;
+function beginGizmo() { if (S.selVerts.length) { record(S.selMesh); const m = S.cur.scene.meshes[S.selMesh]; gizmoStart = { at: pivot.position.clone(), P: S.selVerts.map(i => m.P[i].slice()) }; } }
+function endGizmo() { gizmoStart = null; if (S.selVerts.length) inspectVerts(); }
+function onGizmo() {
+  if (!gizmoStart) return;
+  const m = S.cur.scene.meshes[S.selMesh], d = pivot.position.clone().sub(gizmoStart.at), s = m.scale;
+  const c = conv(m);
+  const rnd = m.skin ? (v => v) : Math.round;
+  S.selVerts.forEach((i, k) => { const p = gizmoStart.P[k]; m.P[i] = [rnd(p[0] + d.x / s * c[0]), rnd(p[1] + d.y / s * c[1]), rnd(p[2] + d.z / s * c[2])]; });
+  refreshMesh(S.selMesh);
+}
+
+
+// ------------------------------------------------------------ animation playback
+let skelLines = null;
+const skinned = () => S.cur ? S.cur.scene.meshes.map((m, i) => [m, i]).filter(([m]) => m.skin && m.skin.bindWorld) : [];
+function setupAnim() {
+  const sk = skinned(); anim.clip = -1; anim.frame = 0; anim.playing = false; $('play').textContent = 'Play';
+  const clips = sk.length ? sk[0][0].skin.clips : [];
+  $('animBar').hidden = !clips.length; $('tSkelWrap').hidden = !sk.length;
+  if (!sk.length) { clearSkel(); return; }
+  $('clipSel').innerHTML = '<option value="-1">Bind pose (editable)</option>' + clips.map((c, i) => `<option value="${i}">${esc(c.name)} · ${c.frames} f</option>`).join('');
+  $('scrub').max = 0; $('scrub').value = 0; updFrameLbl(); drawSkel();
+  for (const [m] of sk) m._nl = m.N.map((n, v) => K.SK.rotT(m.skin.bindWorld[m.skin.sv ? m.skin.sv[v][2] : m.skin.weights[v][0][0]], n || [0, 1, 0]));
+}
+function curFrames() { const sk = skinned(); return anim.clip < 0 || !sk.length ? 0 : sk[0][0].skin.clips[anim.clip].frames; }
+function updFrameLbl() { const n = curFrames(); $('frameLbl').textContent = anim.clip < 0 ? 'bind' : `${Math.floor(anim.frame)} / ${n - 1}`; }
+function bonesWorld(m) {
+  if (anim.clip < 0) return m.skin.bindWorld;
+  const name = skinned()[0][0].skin.clips[anim.clip].name, clip = m.skin.clips.find(c => c.name === name);
+  return K.SK.world(m.skin, K.SK.clipLocal(m.skin, clip, anim.frame));
+}
+function applyPose() {
+  for (const [m, i] of skinned()) {
+    if (anim.clip < 0) { refreshMesh(i); continue; }
+    const W = bonesWorld(m), g = objs[i].geometry, s = m.scale, c = conv(m), pos = g.attributes.position.array, nrm = g.attributes.normal.array;
+    m.skin.sv.forEach((v, k) => {
+      const p = K.SK.skinPoint(W, v), n = K.SK.rot(W[v[2]], m._nl[k]);
+      pos[k * 3] = p[0] * s * c[0]; pos[k * 3 + 1] = p[1] * s * c[1]; pos[k * 3 + 2] = p[2] * s * c[2];
+      nrm[k * 3] = n[0] * c[0]; nrm[k * 3 + 1] = n[1] * c[1]; nrm[k * 3 + 2] = n[2] * c[2];
+    });
+    g.attributes.position.needsUpdate = true; g.attributes.normal.needsUpdate = true; g.computeBoundingSphere();
+  }
+  normalHelpers.forEach(h => h.update()); drawSkel(); updFrameLbl();
+}
+function clearSkel() { if (skelLines) { scene3.remove(skelLines); skelLines.geometry.dispose(); skelLines = null; } }
+function drawSkel() {
+  clearSkel(); if (!$('tSkel').checked) return;
+  const pts = [];
+  for (const [m] of skinned()) {
+    if (m.hidden) continue;
+    const W = bonesWorld(m), s = m.scale, c = conv(m), at = b => [W[b][3] * s * c[0], W[b][7] * s * c[1], W[b][11] * s * c[2]];
+    m.skin.parents.forEach((p, b) => { if (p >= 0) pts.push(...at(p), ...at(b)); });
+  }
+  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
+  skelLines = new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color: 0xffc14d, depthTest: false })); skelLines.renderOrder = 9; scene3.add(skelLines);
+}
+function setClip(i) {
+  anim.clip = i; anim.frame = 0; $('clipSel').value = String(i);
+  $('scrub').max = Math.max(0, curFrames() - 1); $('scrub').value = 0;
+  if (i >= 0 && S.mode === 'vert') setMode('obj');
+  applyPose(); msg(i < 0 ? 'Showing the bind pose. Vertex edits apply here.' : `Clip ${skinned()[0][0].skin.clips[i].name}, ${curFrames()} frames at 30 fps.`);
+}
+$('clipSel').onchange = () => setClip(+$('clipSel').value);
+$('scrub').oninput = () => { anim.frame = +$('scrub').value; anim.playing = false; $('play').textContent = 'Play'; applyPose(); };
+$('play').onclick = () => {
+  if (anim.clip < 0) setClip(0);
+  anim.playing = !anim.playing; anim.last = performance.now(); $('play').textContent = anim.playing ? 'Pause' : 'Play';
+};
+$('tSkel').onchange = drawSkel;
+function tickAnim(now) {
+  if (!anim.playing || anim.clip < 0) return;
+  const n = curFrames(); anim.frame += (now - anim.last) / 1000 * 30 * +$('speed').value; anim.last = now;
+  if (anim.frame > n - 1) { if ($('loop').checked) anim.frame %= Math.max(1, n - 1); else { anim.frame = n - 1; anim.playing = false; $('play').textContent = 'Play'; } }
+  $('scrub').value = Math.floor(anim.frame); applyPose();
+}
+
+// ------------------------------------------------------------ toggles
+$('tTex').onchange = $('tCol').onchange = $('tWire').onchange = () => S.cur && refreshMaterials();
+$('tNrm').onchange = () => S.cur && refreshHelpers();
+$('tGrid').onchange = () => { grid.visible = $('tGrid').checked; };
+$('frameBtn').onclick = () => frameAll();
+addEventListener('keydown', e => {
+  if (e.target.matches('input,select,textarea')) return;
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); e.shiftKey ? doRedo() : doUndo(); }
+  else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') { e.preventDefault(); doRedo(); }
+  else if (e.key === 'f') frameAll();
+  else if (e.key === 'c') frameAll('char');
+  else if (e.key === ' ' && !$('animBar').hidden) { e.preventDefault(); $('play').click(); }
+  else if (e.key === 'Escape') { S.selVerts = []; gizmo.detach(); showPoints(); }
+});
+
+// ------------------------------------------------------------ open / drop
+$('open').onclick = $('open2').onclick = () => $('fileIn').click();
+$('fileIn').onchange = e => { readFiles([...e.target.files]); e.target.value = ''; };
+addEventListener('dragover', e => { e.preventDefault(); frame.classList.add('drag'); });
+addEventListener('dragleave', e => { if (!e.relatedTarget) frame.classList.remove('drag'); });
+addEventListener('drop', e => { e.preventDefault(); frame.classList.remove('drag'); readFiles([...e.dataTransfer.files]); });
+
+// ------------------------------------------------------------ saving
+const OK_EXT = /\.(gif|png|jpe?g|webp|txt|json|md|zip|html|svg|pdf|csv)$/i;
+let dl = null; try { claude.use('downloads').then(d => { dl = d; }).catch(() => {}); } catch (e) { }
+async function saveFile(name, data) {
+  if (dl) {
+    let fn = name, body = data;
+    if (!OK_EXT.test(name)) { fn = name + '.zip'; body = X.zip([[name, data]]); }
+    try { await dl.save({ filename: fn, data: new Blob([body]) }); msg('Saved ' + fn + '.'); }
+    catch (err) { msg(err && err.code === 'declined' ? 'Save cancelled.' : 'Could not save ' + fn + (err && err.message ? ': ' + err.message : '.')); }
+    return;
+  }
+  const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([data])); a.download = name;
+  document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 2000); msg('Saved ' + name + '.');
+}
+function pngOf(rgba, w, h) {
+  const cv = document.createElement('canvas'); cv.width = w; cv.height = h;
+  cv.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(rgba), w, h), 0, 0);
+  return new Promise(r => cv.toBlob(b => b.arrayBuffer().then(a => r(new Uint8Array(a))), 'image/png'));
+}
+$('save').onclick = async () => {
+  const L = S.cur; if (!L) return; msg('Encoding game files…'); await new Promise(r => setTimeout(r, 20));
+  const out = [];
+  try {
+    if (L.fmdx) out.push([L.level.name, K.NJ.write(L.level.parsed)]);
+    else if (L.level) out.push([L.level.name, K.writeLevel(L.level.parsed)]);
+    if (L.tin) out.push([L.tin.name, K.writeTin(L.tin.parsed)]);
+    if (L.gfx && L.gfx.parsed) out.push([L.gfx.name, K.writeGfx(L.gfx.parsed, L.tin.parsed)]);
+  } catch (err) { msg('Could not encode: ' + err.message); return; }
+  await saveFile(L.scene.name + '_edited.zip', X.zip(out));
+};
+const menu = $('exportMenu');
+$('exportBtn').onclick = () => { const o = !menu.classList.contains('open'); menu.classList.toggle('open', o); $('exportBtn').setAttribute('aria-expanded', o); };
+addEventListener('click', e => { if (!e.target.closest('.menu')) { menu.classList.remove('open'); $('exportBtn').setAttribute('aria-expanded', false); } });
+menu.addEventListener('click', async e => {
+  const b = e.target.closest('button[data-f]'); if (!b || !S.cur) return; menu.classList.remove('open');
+  const f = b.dataset.f; msg('Exporting ' + f.toUpperCase() + '…');
+  try {
+    const files = await X.exportScene(S.cur.scene, f, pngOf);
+    if (files.length === 1) await saveFile(files[0][0], files[0][1]);
+    else await saveFile(`${S.cur.scene.name}_${f}.zip`, X.zip(files));
+  } catch (err) { msg('Export failed: ' + err.message); }
+});
+window.__codek = S;
+window.__codek3 = { camera, objs: () => objs, canvas };
+}
+</script>
+</body>
+</html>
