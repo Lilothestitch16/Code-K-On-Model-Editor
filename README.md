@@ -75,12 +75,15 @@ GameCube display-list sub-blocks inside chunks: tag `LDWM`/`LDYD`/`LDHS`/`LDTS` 
 
 **MWLD**
 ```
-u32 nfaces, u32 nverts, u32 ?, u32 ngroups, u32 ?
-nfaces x 20  : u32 0, u16 a,pad, u16 b,pad, u16 c,pad, u16 material, u16 flags   (GameCube only; 0 on PC/PSP)
+u32 nfaces, u32 nverts, u32 nplanes, u32 ngroups, u32 ?
+nfaces x 20  : u32 flags, u16 a,pad, u16 b,pad, u16 c,pad, u16 material, u16 flags   (GameCube only; 0 on PC/PSP)
 nverts x 16  : s16 x,y,z,w   s16 u,v (4.12)   u8 r,g,b,a          (all platforms)
-ngroups x 0xB8 : char name[32] ...
-render data  : PC = VIF packets, PSP = GE blocks, GCN = MWDL list
+nplanes x 8  : s16 nx,ny,nz (4.12 unit normal), u16              (collision planes; only when nfaces > 0)
+ngroups x 0x94 : char name[16] ("01", "02", ...), ..., +0x24 u32 vertex base, +0x28 u32 first face,
+                 +0x2C u16 face count, ..., +0x70 u32 display-list offset (-1 on some levels)
+render data  : PC = VIF packets, PSP = GE blocks, GCN = MWDL lists, in group order
 ```
+**Groups:** big world levels are split into groups (L1 has 5, L2 37, L14 18), and every group's face and display-list indices count from 0 at its own vertex base. The first versions read all indices against vertex 0, so only the first group was right and every other group was drawn with the wrong vertices: L1, L2 and L14 came out as a crumpled ball of spikes. The tools now add the group's vertex base. Multi-group worlds are built from the generic face list (with material `0xFFFF` collision faces left out), which holds exactly the triangles the display lists draw; single-group levels keep using the display lists. Character levels have one group, so they are unchanged.
 
 On world levels the generic face list also holds collision-only faces (material `0xFFFF`, long thin triangles); the display lists hold only drawn faces, and every drawn triangle is in the generic list (checked on L1, L2, L14).
 
@@ -183,5 +186,6 @@ Hands and hair are separate models with their own rigs, but they share bones wit
 * Ninja packs: Python, JavaScript and C# read all 20 packs identically (positions, faces, UVs, bones, weights, textures). Winding is consistent (no edge used twice in one direction) with positive enclosed volume. Blender renders all 20 outfits textured, and posed GLB and FBX deform the same way. An unedited editor save is byte-identical; a vertex edit lands exactly; re-encoding a decoded texture is pixel-identical.
 * Levels with several animated rigs (Aelita and her wings) export clips by name: SMD and DAE pair `WEAPON_WINGS_Flight_Begin` with `AELITA_Flight_Begin`, and rigs with no matching clip hold their bind pose (this used to crash the SMD export).
 * Normals, hair packs and combined packs: Python, JavaScript and C# agree on all 26 Ninja packs, the body+hair combinations and the Code Lyoko levels (positions, faces, normals within 1e-7). Combined editor saves reproduce each pack byte-for-byte; an edit lands only in its own pack.
+* World groups: with the vertex bases applied, the generic drawn faces and the display lists are the same triangle set on L1, L2 and L14 (9,435, 29,346 and 29,887 triangles; differences of 5-9 faces). Python, JavaScript and C# build identical world meshes; editor saves stay byte-identical.
 * Level materials through the anim table: Python, JavaScript (editor) and C# resolve the same texture for every material id on L1, L2, L14, L100 and L104; L2 renders as sand and L14 as ice. Back-face culling: editor exports write `doubleSided: false` with the toggle on and `true` with it off; C# level positions match Python within 1.3e-6.
 * The MaxScript was not run inside 3ds Max (none available here). Its embedded C# helper was compiled under C# 5 rules and matches Python (bind positions identical; Max-style linear-blend skinning from its bind and clip matrices is within 0.11 mm of the game formula).

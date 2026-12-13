@@ -464,13 +464,22 @@ function parseMwld(R, o, end, platform) {
       c: Array.from(R.d.subarray(p + 12, p + 16)), rec: { enc: 'mwld16', off: p } });
     p += 16;
   }
+  if (nfaces) p += 8 * R.u32(o + 8);   // collision planes: s16 normal x3 (4.12) + u16
   const gs = p;
-  const m = newMesh('World_' + (ngroups ? cstr(R.d, p, 32) : 'MWLD'), 'world', WORLD_SCALE);
+  // 0x94-byte group records: +0x24 vertex base, +0x28 first face, +0x2C face count; each group's
+  // face and display-list indices count from its own vertex base (see codek/formats.py parse_mwld)
+  let groups = [];
+  for (let g = 0; g < ngroups; g++) { const q = p + g * 0x94; groups.push({ vb: R.u32(q + 0x24), fs: R.u32(q + 0x28), fc: R.u16(q + 0x2C) }); }
+  if (!(nfaces && ngroups && groups.reduce((a, g) => a + g.fc, 0) === nfaces)) groups = [{ vb: 0, fs: 0, fc: nfaces }];
+  const m = newMesh('World_' + (ngroups ? cstr(R.d, p, 16) : 'MWLD'), 'world', WORLD_SCALE);
   if (nfaces) {
     m.source = 'generic';
     for (const g of gen) addV(m, g.p, g.uv, g.c, null, g.rec);
-    for (const f of faces) if (Math.max(f[0], f[1], f[2]) < nverts) m.T.push(f);
-    if (platform === 4) {
+    for (const g of groups) for (let k = g.fs; k < g.fs + g.fc; k++) {
+      const f = faces[k];
+      if (f[3] !== 0xFFFF && Math.max(f[0], f[1], f[2]) + g.vb < nverts) m.T.push([f[0] + g.vb, f[1] + g.vb, f[2] + g.vb, f[3]]);   // 0xFFFF = collision only
+    }
+    if (platform === 4 && groups.length === 1) {
       const tris = [];
       for (const b of gxBlocks(R, gs, end)) if (b.tag === 'MWDL') gxToTris(R, b, nverts, tris, m.P);
       if (tris.length) { m.T = tris; m.source = 'gx-dl'; }

@@ -1036,14 +1036,26 @@ namespace CodeK
                 vuv.Add(new double[] { S16(p + 8) / 4096.0, S16(p + 10) / 4096.0 });
                 vc.Add(new int[] { d[p + 12], d[p + 13], d[p + 14], d[p + 15] }); p += 16;
             }
+            if (nfaces > 0) p += 8 * U32(o + 8);   // collision planes: s16 normal x3 (4.12) + u16
             int groupStart = p;
-            m.Name = "World_" + (ngroups > 0 ? CStr(d, p, 32) : "MWLD");
+            // 0x94-byte group records: +0x24 vertex base, +0x28 first face, +0x2C face count; each group's
+            // face and display-list indices count from its own vertex base (see codek/formats.py parse_mwld)
+            List<int[]> groups = new List<int[]>(); int fsum = 0;
+            for (int g = 0; g < ngroups; g++) { int q = p + g * 0x94; groups.Add(new int[] { U32(q + 0x24), U32(q + 0x28), U16(q + 0x2C) }); fsum += U16(q + 0x2C); }
+            if (!(nfaces > 0 && ngroups > 0 && fsum == nfaces)) { groups.Clear(); groups.Add(new int[] { 0, 0, nfaces }); }
+            m.Name = "World_" + (ngroups > 0 ? CStr(d, p, 16) : "MWLD");
             if (nfaces > 0)
             {
                 m.Source = "generic";
                 for (int i = 0; i < nverts; i++) m.Add(vp[i], vuv[i], vc[i], null);
-                foreach (int[] f in faces) if (f[0] < nverts && f[1] < nverts && f[2] < nverts) m.T.Add(f);
-                if (Platform == 4)
+                foreach (int[] g in groups)
+                    for (int k = g[1]; k < g[1] + g[2]; k++)
+                    {
+                        int[] f = faces[k]; int vb = g[0];
+                        if (f[3] != 0xFFFF && f[0] + vb < nverts && f[1] + vb < nverts && f[2] + vb < nverts)   // 0xFFFF = collision only
+                            m.T.Add(new int[] { f[0] + vb, f[1] + vb, f[2] + vb, f[3] });
+                    }
+                if (Platform == 4 && groups.Count == 1)
                 {
                     List<int[]> tris = new List<int[]>();
                     foreach (GxBlock b in GxBlocks(groupStart, end)) if (b.Tag == "MWDL") GxToTris(b, nverts, tris, m.P);

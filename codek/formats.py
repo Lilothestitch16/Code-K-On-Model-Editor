@@ -501,11 +501,20 @@ def parse_mwld(data, e, ch, platform):
         u, v = r.s16(p + 8), r.s16(p + 10)
         col = tuple(data[p + 12:p + 16])
         verts.append(((x, y, z), (u / 4096.0, v / 4096.0), col)); p += 16
+    planes_offset = p
+    p += 8 * unk0 if nfaces else 0  # unk0 x 8 bytes: s16 x,y,z (4.12 unit normal), u16 (collision planes)
     groups = []
     group_start = p
     for g in range(ngroups):
-        groups.append(dict(name=cstr(data[p:p + 32]), offset=p))
-        p += 0xB8
+        # 0x94-byte group record: name, ..., +0x24 u32 vertex base, +0x28 u32 first face, +0x2C u16 face count.
+        # Each group's face (and display-list) indices count from its own vertex base.
+        groups.append(dict(name=cstr(data[p:p + 16]), offset=p, vertex_base=r.u32(p + 0x24),
+                           face_start=r.u32(p + 0x28), face_count=r.u16(p + 0x2C)))
+        p += 0x94
+    if not (nfaces and ngroups and sum(g['face_count'] for g in groups) == nfaces):
+        groups = [dict(name=groups[0]['name'] if groups else '', offset=group_start, vertex_base=0,
+                       face_start=0, face_count=nfaces)]
+    info.update(planes=unk0, planes_offset=planes_offset)
     mesh = Mesh('World_' + (groups[0]['name'] if groups else 'MWLD'), 'world')
     mesh.scale = WORLD_SCALE
     mesh.meta = dict(info=info, groups=groups, generic_vertex_offset=o + 20 + nfaces * 20)
@@ -513,17 +522,24 @@ def parse_mwld(data, e, ch, platform):
         mesh.source = 'generic'
         for pos, uv, col in verts:
             mesh.add_vertex(pos, uv, col)
-        for a, b, c, mat, fl in faces:
-            if max(a, b, c) < nverts:
-                mesh.tris.append((a, b, c, mat))
-        if platform == 4:
+        alltris = []
+        for g in groups:
+            vb = g['vertex_base']
+            for a, b, c, mat, fl in faces[g['face_start']:g['face_start'] + g['face_count']]:
+                if max(a, b, c) + vb < nverts:
+                    alltris.append((a + vb, b + vb, c + vb, mat))
+        mesh.generic_tris = alltris
+        # material 0xFFFF = collision-only faces (never drawn)
+        mesh.tris = [t for t in alltris if t[3] != 0xFFFF]
+        if platform == 4 and len(groups) == 1:
+            # single-group levels: the display lists are authoritative (L245's generic list has a bad face)
             blocks = [b for b in find_gx_blocks(data, group_start, ch['end']) if b['tag'] == 'MWDL']
             tris = []
             for b in blocks:
                 prims, nattr = parse_gx_dl(data, b['dl'], b['end'], nverts)
                 gx_prims_to_tris(prims, b['material'], tris, mesh.positions)
             if tris:
-                mesh.generic_tris = mesh.tris; mesh.tris = tris; mesh.source = 'gx-dl'
+                mesh.tris = tris; mesh.source = 'gx-dl'
     elif platform == 3:
         mesh.source = 'vif'
         for bt in parse_vif_batches(data, group_start, ch['end'], e):
