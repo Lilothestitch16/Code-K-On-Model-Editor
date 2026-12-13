@@ -99,6 +99,9 @@ def cmd_info(a):
             sc = F.load_scene(p, decode_textures=False)
             for m in sc.meshes:
                 print('  mesh %-22s %-7s %-7s verts %4d tris %4d materials %s' % (m.name, m.kind, m.source, len(m.positions), len(m.tris), m.materials()))
+            for ch in h['chunks']:
+                if ch['tag'] == 'SONA':
+                    print('  static-object prototypes (SONA names, one per STAO prototype): %s' % ', '.join(F.parse_sona(data, e, ch)))
         elif k == 'tin':
             t = F.parse_tin(data, e)
             print('  %d materials, %d anim entries, %d textures' % (len(t['materials']), len(t['anims']), len(t['textures'])))
@@ -107,7 +110,13 @@ def cmd_info(a):
                 print('   tex%02d fmt 0x%08x %4dx%-4d mips %d %s offset 0x%x' % (tx['index'], tx['format'], L['width'], L['height'], L['mips'],
                       'alpha-chain' if L['gx_alpha'] else '', tx['offset']))
         elif k == 'cp2':
-            print('  ', json.dumps({k_: v for k_, v in F.parse_cp2(data, e).items() if k_ != 'raw'}))
+            c = F.parse_cp2(data, e)
+            if 'points' in c:
+                print('  %d groups, %d points, %d links (%d tail bytes)' % (len(c['groups']), len(c['points']), len(c['links']), c['tail_size']))
+                for g in c['groups']:
+                    print('   group %-12s counts %s' % (g['name'], g['counts']))
+            else:
+                print('  ', json.dumps({k_: v for k_, v in c.items() if k_ != 'raw'}))
 
 
 def cmd_unpack(a):
@@ -175,12 +184,15 @@ def cmd_inject_pack(a):
 
 
 def cmd_convert(a):
-    if is_fmdx(a.level):
-        sc = N.load_fmdx(a.level)
+    if all(is_fmdx(p) for p in a.level):
+        sc = N.load_fmdx(a.level)                     # several packs (body + hair) combine into one character
     else:
+        if len(a.level) > 1:
+            sys.exit('only Ninja character packs (.bin) can be combined')
+        a.level = a.level[0]
         tin, gfx, cp2 = companions(a.level)
         sc = F.load_scene(a.level, a.tin or tin, a.gfx or gfx, a.cp2 or cp2)
-    for p in X.export(sc, a.out):
+    for p in X.export(sc, a.out, cull=not a.double_sided):
         print('wrote', p)
 
 
@@ -199,7 +211,7 @@ def cmd_all(a):
         d = os.path.join(a.out, name); os.makedirs(d, exist_ok=True)
         X.write_textures(sc, os.path.join(d, 'textures'))
         for fmt in a.formats.split(','):
-            X.export(sc, os.path.join(d, '%s.%s' % (name, fmt)))
+            X.export(sc, os.path.join(d, '%s.%s' % (name, fmt)), cull=not a.double_sided)
         json.dump(dict(platform=F.PLATFORM_NAMES.get(sc.platform), chunks=sc.chunks, lights=sc.lights, nodes=sc.nodes,
                        materials=sc.materials, meshes=[dict(name=m.name, kind=m.kind, source=m.source, verts=len(m.positions),
                                                             tris=len(m.tris), materials=m.materials()) for m in sc.meshes]),
@@ -219,10 +231,12 @@ def main():
     s.add_argument('-o', '--out', required=True); s.set_defaults(f=cmd_inject)
     s = sp.add_parser('inject-pack', help='replace a texture inside a Ninja FMDX character pack (.bin)')
     s.add_argument('pack'); s.add_argument('texture'); s.add_argument('png'); s.add_argument('-o', '--out', required=True); s.set_defaults(f=cmd_inject_pack)
-    s = sp.add_parser('convert'); s.add_argument('level'); s.add_argument('--tin'); s.add_argument('--gfx'); s.add_argument('--cp2')
-    s.add_argument('-o', '--out', required=True); s.set_defaults(f=cmd_convert)
+    s = sp.add_parser('convert'); s.add_argument('level', nargs='+', help='a level, or one or more character packs'); s.add_argument('--tin'); s.add_argument('--gfx'); s.add_argument('--cp2')
+    s.add_argument('-o', '--out', required=True)
+    s.add_argument('--double-sided', action='store_true', help='turn off back-face culling (every material two-sided)'); s.set_defaults(f=cmd_convert)
     s = sp.add_parser('all'); s.add_argument('folder'); s.add_argument('-o', '--out', default='export')
-    s.add_argument('--formats', default='glb,gltf,fbx,dae,smd,obj'); s.set_defaults(f=cmd_all)
+    s.add_argument('--formats', default='glb,gltf,fbx,dae,smd,obj')
+    s.add_argument('--double-sided', action='store_true', help='turn off back-face culling (every material two-sided)'); s.set_defaults(f=cmd_all)
     a = ap.parse_args(); a.f(a)
 
 

@@ -3,7 +3,8 @@
 Reverse-engineered tools for two engines:
 
 * **Code Lyoko level packages** (`L1xx`/`L2xx`, PC / PSP / GameCube): characters Odd (L100), Ulrich (L102/L103), Aelita (L104/L105), Yumi (L106/L107), William (L123), the Block monster (L110), plus HUD and gallery levels (L230, L245). Characters carry two-bone skin weights and 30-75 animation clips.
-* **Sega Ninja character packs** (`chr_MU_body01.bin`…`20.bin`, PSP, *K-On! Houkago Live*): FMDX containers with `.uno` models, `.una` bone names and `.uvr` textures. Each pack is one of Mugi's 20 outfits (body plus both hands, 107-120 named bones, up to four weights per vertex; no head or animation in these packs).
+* **Sega Ninja character packs** (`chr_MU_body01.bin`…`20.bin`, PSP, *K-On! Houkago Live*): FMDX containers with `.uno` models, `.una` bone names and `.uvr` textures. `chr_MU_body01`–`22` are Mugi's outfits (body plus both hands, 107-120 named bones, up to four weights per vertex; `body22` holds only the hands). `chr_MU_hair01`–`04` are hairstyles and headpieces (`hair04` is a cat head with a face), rigged to the same skeleton. Load a body and a hair pack together to get one character on one rig. `chr_MU_std`, `chr_AZ_std`, `chr_MI_std`, `chr_RI_std` and `chr_YU_std` are the five band members' complete standard models (body, hands, head and face in one pack). No animation came with these files.
+* **Code Lyoko world levels** (L1 test sector with the monster spawners, L2 Desert, L14 Ice): world mesh, platforms, scenery objects, control-point files (`.cp2`) and camera tracks (`CAM.BIN`).
 
 | Part | File | What it does |
 |---|---|---|
@@ -24,11 +25,16 @@ python codek_tool.py unpack L230.PC -o raw     /   pack raw/L230.PC.bin L230.PC 
 python codek_tool.py info     chr_MU_body01.bin                           # Ninja pack: file list + models
 python codek_tool.py unpack   chr_MU_body01.bin -o raw                    # original PSP_GAME/... folder tree
 python codek_tool.py convert  chr_MU_body01.bin -o mugi01.fbx
+python codek_tool.py convert  chr_MU_body01.bin chr_MU_hair01.bin -o mugi.fbx   # body + hair, one rig
 python codek_tool.py textures chr_MU_body01.bin -o tex
 python codek_tool.py inject-pack chr_MU_body01.bin mugi_body01 new.png -o chr_MU_body01_new.bin
 ```
 
-In 3ds Max pick the `.bin` as the level (texture fields stay empty). In the editor open the `.bin` on its own.
+**Back-face culling** is on everywhere by default, as in the game: the editor has a *Backface culling* toggle that also sets what the exports write, the Max importer has a *Backface culling* checkbox (object `backfacecull`, materials one-sided), and the CLI writes one-sided materials unless `--double-sided` is given (`convert` and `all`). Lyoko worlds are built to be seen from inside; drawn double-sided from outside they look like a ball of spikes.
+
+**Faces and outlines (Ninja std packs):** each face stores every expression at once. The tools split it: `<model>_face` (neutral face with the eyes) is shown, `smile_face`, `failure_face` and `hi_face` (blush) come in as hidden meshes on the same rig, so you switch an expression by toggling visibility. `*_OL` nodes are inverted-hull cartoon outlines; they become `<model>_outline` meshes with one-sided materials, so they only draw as a rim when culling is on.
+
+In 3ds Max pick the body `.bin` as the level; the TIN and GFX fields can each hold an extra pack (a matching `_hair` pack is filled in automatically) and they import as one rigged mesh. In the editor open one pack, or a body and its hair together: the file panel then offers the combined character, and saving writes each `.bin` back separately.
 
 Rigged exports: GLB/glTF (skin + one animation per clip), FBX (LimbNodes, Skin/Cluster deformers, BindPose, one AnimationStack per clip), DAE (skin controller, all clips on one timeline split by `library_animation_clips`) and SMD (weighted reference mesh plus `<name>_<clip>.smd` per clip). OBJ is the static bind pose. Clips are baked at every frame at 30 fps; the frame rate is not stored in the files, and 30 fits the walk and run cycle lengths.
 
@@ -56,13 +62,14 @@ Header `u32 version (3), u32 platform, u32 body size`, then chunks `tag[4] u32 s
 | Chunk | Meaning |
 |---|---|
 | `MWLD` | World mesh |
-| `STAO`, `SONA` | Small/empty tables (kept raw) |
+| `STAO` | Static scenery objects (see below; empty on character levels) |
+| `SONA` | One NUL-separated name per STAO prototype (`OBMS_DESERT_ROCHE01E`, `OBMS_DESERT_TREE01`; in L1 the monster spawners `BLOCK`, `KANKRELA`, `MEGATANK`, …) |
 | `DYNO` | Dynamic objects (named meshes) |
-| `VOX1` | 64-byte voxel/sector header (kept raw) |
+| `VOX1` | Collision voxel grid (64-byte header, then cells; kept raw) |
 | `LIGT` | `u32 0, u32 0, u32 n`, then n x (`rgb0`, `u16`, `u16`) light/colour table |
 | `ENGD` | End marker |
 
-GameCube display-list sub-blocks inside chunks: tag `LDWM`/`LDYD`/`LDHS` (= MWDL / DYDL / SHDL). The 16 bytes before the tag hold the list size (at tag−16, or at tag−8 when that is 0) and the material (u32 at tag−4); the GX list starts 16 bytes after the tag. Opcodes 0x80 quads, 0x90 triangles, 0x98 strip, 0xA0 fan (low 3 bits = VAT), `u16 count`, then per vertex N × `u16` indices (the first is the vertex index). One DYDL per material; SHDL closes an object.
+GameCube display-list sub-blocks inside chunks: tag `LDWM`/`LDYD`/`LDHS`/`LDTS` (= MWDL / DYDL / SHDL / STDL). The 16 bytes before the tag hold the list size (at tag−16, or at tag−8 when that is 0) and the material (u32 at tag−4); the GX list starts 16 bytes after the tag. Opcodes 0x80 quads, 0x90 triangles, 0x98 strip, 0xA0 fan (low 3 bits = VAT), `u16 count`, then per vertex N × `u16` indices (the first is the vertex index). One DYDL per material; SHDL closes an object.
 
 **Coordinates:** everything lives in one right-handed, Y-up space with clockwise front faces (the GameCube GX convention); Odd stands on y = 0 with his head at about +6500 and faces +Z. World units are 256 per metre; dynamic objects use 4.12 fixed point (4096 = 1). Exports keep positions as they are and reverse the triangle order to counter-clockwise; nothing is mirrored. In 3ds Max (Z-up) positions become `(x, −z, y)`, a pure rotation, so characters face the front viewport. `HUD_` panels face +X. The bytes some vertex formats carry where a normal could be are not reliable normals, so normals are computed from the geometry. **UV:** the texture row measured from the top is `1 + v` (v runs from −1 at the top of the image to 0 at the bottom), so top-left-origin formats get `(u, 1 + v)` and bottom-left ones `(u, −v)`.
 
@@ -74,6 +81,22 @@ nverts x 16  : s16 x,y,z,w   s16 u,v (4.12)   u8 r,g,b,a          (all platforms
 ngroups x 0xB8 : char name[32] ...
 render data  : PC = VIF packets, PSP = GE blocks, GCN = MWDL list
 ```
+
+On world levels the generic face list also holds collision-only faces (material `0xFFFF`, long thin triangles); the display lists hold only drawn faces, and every drawn triangle is in the generic list (checked on L1, L2, L14).
+
+**Materials go through the tin animation table.** A mesh's material id is an index into the tin's `nanim` table, not the material table: entry type 1 = one material (`index`), types 2/4/6/21/23 = a flip-book of `b` frames starting at material `index`. The tools use the first frame. Character levels L1xx mostly have an identity table, which hid this; on L2 and L14 reading the id as a material gave the wrong (dark) textures, and on Aelita's level the wings and floor showed the energy-orb texture.
+
+**STAO** (static scenery)
+```
+u32 nfaces, u32 nverts, u32 ncolours (= 2·nverts), u32 nprototypes (= SONA name count), u32 ninstances, u32 ?
+nfaces x 20 : u32 0, u16 a,b,c (at +2/+4/+6), ..., u16 flags at +16
+nverts x 12 : s16 x, 0, z, w, u, v     (y is always 0: a 2D table, not prop geometry)
+ncolours x 8
+prototype records (0x34) and instance records (0x90: +0x28 s16 extents, +0x72 prototype index,
+  +0x74 s32 x3 16.16 position, +0x80 s32 x3 rotation, 4096 = one turn, +0x8C colour offset)
+STDL display lists (tag LDTS): 8 per drawn prototype, u32 before the tag = slot 0-7
+```
+Not solved: the STDL lists use a vertex array that is not the one above, and instance positions do not land on the world under any clean scale/axis, so scenery props are not exported yet.
 
 **DYNO**
 ```
@@ -107,6 +130,8 @@ The shipped GameCube generic face list can contain corrupt triangles (L245 has o
 
 **PSP GE block:** `u32 size, u32 0, u32 material, u32 vertex format`, then `0x1D000001`, PRIM words (`0x04tt cccc`: type 3 tris / 4 strip / 5 fan), RET `0x0B000000`, then vertices. 12-byte vertices: `u16 u,v (+0x8000, 4.12)`, `u16 RGBA4444`, `s16 x,y,z`. 16-byte vertices add `s8 normal x3 + pad` before the position.
 
+Normals: the files carry no usable normals, so they are computed. The game splits vertices at texture and material seams; each copy used to average only its own faces, which showed as patchy seams (Odd's torso and legs). Normals now average every face touching the same position, weighted by corner angle, and leave out faces more than 60° away from the vertex's own faces (`CREASE_DEG`), so seams shade smoothly and real creases (hems, soles, ear tips) stay sharp. Ninja models use the same rule.
+
 ### Texture directory (`<level>tin.pc`)
 ```
 u32 version, u32 platform, u32 nmat, u32 nanim, u32 ntex, pad to 0x20
@@ -119,8 +144,16 @@ Format low nibble: `1` = 8-bit palettised (PC/PSP: 1024-byte RGBA palette first)
 ### Texture bank (`<level>gfx.pc`)
 Raw pixel data addressed by the tin offsets (the offsets add up exactly to the bank size).
 
-### `.cp2` (uncompressed, 112 bytes)
-`u32 100, u32 2, ...`, name `Node_Standard` at 0x28, a float at 0x5C (1.3546). Parsed and reported; its purpose is unknown.
+### `.cp2` (uncompressed control points)
+`u32 100, u32 record count`, then 48-byte records, type at +12:
+* `4` group: u16 x4 counts at +24, name at +32 (`Plateforme`, `teleport`, `PFdebut`, `PFfinal`, `NODE_TMP_PLAYER_`)
+* `1` point: u16 kind at +18, u32 id at +20, f32 x,y,z at +28, two u32 params at +40
+* `5` link: u32 from-id and to-id at +32/+36, then f32 (100.0, 0.5, 0.5): path edges between points
+* a tail section follows (752 bytes in L1).
+Character levels carry a 112-byte file with one `Node_Standard` point. `codek_tool.py info L1.cp2` lists the groups. The point coordinates do not match the world mesh under any clean scale or axis mapping, so they are reported, not placed.
+
+### `CAM.BIN`, `data.BIN`
+`CAM.BIN` is little-endian: two header words, then s32 16.16 fixed-point values (camera keys; `formats.parse_cam` returns them as floats). The record layout is not fully known. `data.BIN`/`datab.BIN` are big-endian offset tables (u32 count, then offsets) into game data that is not geometry; not decoded further.
 
 ### Sega Ninja character pack (`chr_MU_bodyNN.bin`, PSP, little endian)
 `'FMDX'`, u32 size, u32 file count, u32 1; entries at `0x54 + i*0x90`: `char path[0x80]` (NUL-terminated, the rest is junk), u32 offset, u32 size. Paths are the PSP originals (`PSP_GAME/USRDIR/char/hi/model/MU/body/body01/C03_MU_body01.uno`).
@@ -134,7 +167,7 @@ Ninja chunk files (`.uno`, `.una`): `NUIF` header (u32 chunk count, u32 data bas
 * **Sub-object**: u32 type, u32 mesh-set count, ptr mesh sets, u32 texture count, ptr texture map. **Mesh set** (0x24): f32 centre[3], radius, u32 node, s32, u32 material, u32 vertex list, u32 primitive list.
 * **NUNN** (`.una`): u32 0, u32 count, ptr → (u32 node index, ptr name). Names are Maya/Biped style (`Hips`, `RightForeArm`, `L_I01`, `skirt1`, `hair_back`).
 
-Hands are separate models with their own rigs, but they share the wrist bone (`LeftHand`/`RightHand`, identical bind matrix) with the body. The tools fold them into the body model: finger bones are re-parented under the body's wrists, so one skeleton drives the whole character. Units are centimetres (Mugi's body stands 1.30 m to the neck).
+Hands and hair are separate models with their own rigs, but they share bones with the body by name and with identical bind matrices (`LeftHand`/`RightHand` for hands; the hair packs carry the whole 92-100 bone body rig and weight to `head` and `hair_*`). The tools fold every model into the one with the fullest rig: bones it lacks (fingers) are re-parented under it, so one skeleton drives the whole character. Seen vertex types: also `0x583` (one weight, 24 bytes) in `hair04`; textures can be non-square (256×64, 64×256). Hair cards are modelled two-sided (each card is duplicated facing inward), so they render correctly with culling on. Units are centimetres (Mugi's body stands 1.30 m to the neck).
 
 **UVR texture**: `GBIX` (8 bytes), `UVRT` u32 size, u8 palette format (1 = BGR565; 0 = 5551, 2 = 4444, 3 = 8888 decoded too), u8 data format (low nibble 6 = 4-bit, 0xA = 8-bit indices; bit 7 = PSP swizzle, 16-byte × 8-row blocks), u16 0, u16 width, u16 height, palette, indices. Re-encoding keeps the size and format: images with no more colours than the palette keep them exactly, others go through median cut. Every copy of a texture in the pack (the skin texture is stored three times) is rewritten.
 
@@ -148,4 +181,7 @@ Hands are separate models with their own rigs, but they share the wrist bone (`L
 * Skinned exports (Python and editor) were checked against the game's own skinning formula: the GLB and FBX were imported into Blender 5.3 and posed per clip; DAE and SMD were evaluated independently. The largest vertex error across walk, run, climb, death and idle frames is 0.17 mm.
 * T-pose straightening and monster roots: Python, JavaScript and C# bind positions agree (within 1e-10 and float precision) for Odd, Ulrich, Aelita, Yumi, William, the Block and the Manta. Blender-posed GLB/FBX match the game formula to within 2.5 mm for characters and 0.1 mm for monsters.
 * Ninja packs: Python, JavaScript and C# read all 20 packs identically (positions, faces, UVs, bones, weights, textures). Winding is consistent (no edge used twice in one direction) with positive enclosed volume. Blender renders all 20 outfits textured, and posed GLB and FBX deform the same way. An unedited editor save is byte-identical; a vertex edit lands exactly; re-encoding a decoded texture is pixel-identical.
+* Levels with several animated rigs (Aelita and her wings) export clips by name: SMD and DAE pair `WEAPON_WINGS_Flight_Begin` with `AELITA_Flight_Begin`, and rigs with no matching clip hold their bind pose (this used to crash the SMD export).
+* Normals, hair packs and combined packs: Python, JavaScript and C# agree on all 26 Ninja packs, the body+hair combinations and the Code Lyoko levels (positions, faces, normals within 1e-7). Combined editor saves reproduce each pack byte-for-byte; an edit lands only in its own pack.
+* Level materials through the anim table: Python, JavaScript (editor) and C# resolve the same texture for every material id on L1, L2, L14, L100 and L104; L2 renders as sand and L14 as ice. Back-face culling: editor exports write `doubleSided: false` with the toggle on and `true` with it off; C# level positions match Python within 1.3e-6.
 * The MaxScript was not run inside 3ds Max (none available here). Its embedded C# helper was compiled under C# 5 rules and matches Python (bind positions identical; Max-style linear-blend skinning from its bind and clip matrices is within 0.11 mm of the game formula).

@@ -53,6 +53,8 @@ namespace CodeK
         public string[] BoneNames = new string[0];
         public float[] BoneBind = new float[0];      // 12 floats per bone: Max matrix3 rows (x axis, y axis, z axis, position)
         public int WeightsPerVertex = 2;
+        public bool Hidden;                          // alternate face expressions: import hidden
+        public int ShareSkinOf = -1;                 // index of an earlier mesh whose bones this one reuses
         public int[] VertBones = new int[0];         // WeightsPerVertex per vertex, -1 = unused
         public float[] VertWeights = new float[0];   // WeightsPerVertex per vertex
         public string[] ClipNames = new string[0];
@@ -203,6 +205,7 @@ namespace CodeK
         public MeshData[] Meshes = new MeshData[0];
         public TexData[] Textures = new TexData[0];
         public int[] MaterialTexture = new int[0];
+        public bool[] MaterialSingle = new bool[0];   // always single-sided (Ninja outline hulls)
         public string Log = \"\";
         public double WorldScale = 1.0 / 256.0;
         public double DynScale = 1.0 / 4096.0;
@@ -295,7 +298,7 @@ namespace CodeK
         {
             int o = 0; while (o + 4 <= b.Length && !(b[o] == 'U' && b[o + 1] == 'V' && b[o + 2] == 'R' && b[o + 3] == 'T')) o++;
             int pf = b[o + 8], df = b[o + 9]; w = b[o + 12] | (b[o + 13] << 8); h = b[o + 14] | (b[o + 15] << 8);
-            int bits = (df & 0xF) == 6 ? 4 : 8, n = 1 << bits, p = o + 16;
+            int bits = (df & 0xF) == 6 || (df & 0xF) == 8 ? 4 : 8, n = 1 << bits, p = o + 16;   // 8: 4-bit with a 32-bit palette
             byte[][] pal = new byte[n][];
             for (int i = 0; i < n; i++)
             {
@@ -326,6 +329,7 @@ namespace CodeK
         {
             public string Name; public List<string> Tex = new List<string>(); public List<int> MatTex = new List<int>();
             public List<double[]> P = new List<double[]>(), UV = new List<double[]>(); public List<int[]> T = new List<int[]>();
+            public List<int> TriNode = new List<int>(); public List<string> TriGroup; public bool Hidden, Outline; public NModel Rig;
             public List<List<KeyValuePair<int, double>>> W = new List<List<KeyValuePair<int, double>>>();
             public List<int> Parents = new List<int>(); public List<string> Names = new List<string>(); public List<double[]> BindW = new List<double[]>();
         }
@@ -404,12 +408,72 @@ namespace CodeK
                             if (SameD(m.P[a], m.P[b]) || SameD(m.P[b], m.P[c2]) || SameD(m.P[a], m.P[c2])) continue;
                             // GE strips alternate winding; store clockwise (GX) fronts like every other mesh here
                             if (t % 2 == 0) m.T.Add(new int[] { a, c2, b, mat }); else m.T.Add(new int[] { a, b, c2, mat });
+                            m.TriNode.Add(node);
                         }
                         o2 += cnt;
                     }
                 }
             }
             return m;
+        }
+        // Faces carry every expression at once. The plain face (+ open eyes) gets its own visible mesh, alternates
+        // (smile, failure, blush) hidden meshes, *_OL outline hulls a visible single-sided mesh; all share one rig.
+        static readonly string[][] Expressions = { new[] { \"smile_face\", \"smile\" }, new[] { \"failure_face\", \"failure\" }, new[] { \"hi_face\", \"blush\" } };
+        static List<string> TriGroups(NModel m)
+        {
+            if (m.TriGroup != null && m.TriGroup.Count == m.T.Count) return m.TriGroup;
+            List<string> o = new List<string>();
+            for (int i = 0; i < m.T.Count; i++)
+            {
+                int n = i < m.TriNode.Count ? m.TriNode[i] : -1; string lab = \"\";
+                if (n >= 0 && n < m.Names.Count && m.Names[n].EndsWith(\"_OL\")) lab = \"outline\";
+                else if (n >= 0 && n < m.Names.Count && (m.Names[n] == \"face\" || m.Names[n].StartsWith(\"R_eye\") || m.Names[n].StartsWith(\"L_eye\"))) lab = \"face\";
+                while (lab == \"\" && n >= 0 && n < m.Names.Count)
+                {
+                    foreach (string[] e in Expressions) if (m.Names[n] == e[0]) { lab = e[1]; break; }
+                    n = m.Parents[n];
+                }
+                o.Add(lab);
+            }
+            return o;
+        }
+        static NModel SubModel(NModel m, List<bool> keep, string name)
+        {
+            NModel o = new NModel(); o.Name = name; o.Tex = m.Tex; o.MatTex = m.MatTex; o.Parents = m.Parents; o.Names = m.Names; o.BindW = m.BindW;
+            Dictionary<int, int> idx = new Dictionary<int, int>(); List<int> used = new List<int>();
+            for (int i = 0; i < m.T.Count; i++) if (keep[i]) for (int k = 0; k < 3; k++) if (!idx.ContainsKey(m.T[i][k])) { idx[m.T[i][k]] = -1; used.Add(m.T[i][k]); }
+            used.Sort(); for (int n = 0; n < used.Count; n++) idx[used[n]] = n;
+            foreach (int u in used) { o.P.Add(m.P[u]); o.UV.Add(m.UV[u]); o.W.Add(m.W[u]); }
+            o.TriGroup = new List<string>();
+            for (int i = 0; i < m.T.Count; i++) if (keep[i]) { int[] t = m.T[i]; o.T.Add(new int[] { idx[t[0]], idx[t[1]], idx[t[2]], t[3] }); o.TriGroup.Add(m.TriGroup[i]); }
+            return o;
+        }
+        static List<NModel> SplitExpressions(List<NModel> models, List<int> matTex, List<bool> matSingle)
+        {
+            List<NModel> outL = new List<NModel>();
+            string[] order = { \"face\", \"outline\", \"smile\", \"failure\", \"blush\" };
+            foreach (NModel m in models)
+            {
+                m.TriGroup = TriGroups(m);
+                List<string> labels = new List<string>(); foreach (string l in order) if (m.TriGroup.Contains(l)) labels.Add(l);
+                if (labels.Count == 0) { outL.Add(m); continue; }
+                List<bool> keep = new List<bool>(); foreach (string g in m.TriGroup) keep.Add(g == \"\");
+                NModel bas = SubModel(m, keep, m.Name); outL.Add(bas);
+                foreach (string lab in labels)
+                {
+                    keep = new List<bool>(); foreach (string g in m.TriGroup) keep.Add(g == lab);
+                    NModel x = SubModel(m, keep, m.Name + \"_\" + lab); x.Rig = bas;
+                    if (lab == \"outline\")
+                    {
+                        Dictionary<int, int> remap = new Dictionary<int, int>();
+                        foreach (int[] t in x.T) { if (!remap.ContainsKey(t[3])) { remap[t[3]] = matTex.Count; matTex.Add(matTex[t[3]]); matSingle.Add(true); } t[3] = remap[t[3]]; }
+                        x.Outline = true;
+                    }
+                    else if (lab != \"face\") x.Hidden = true;
+                    outL.Add(x);
+                }
+            }
+            return outL;
         }
         static bool SameD(double[] a, double[] b) { return a[0] == b[0] && a[1] == b[1] && a[2] == b[2]; }
         static List<string> ParseUna(byte[] data)
@@ -419,15 +483,21 @@ namespace CodeK
             for (int i = 0; i < n; i++) { int idx = f.U(p + 8 * i); if (idx >= 0 && idx < n) o[idx] = f.Str(f.U(p + 8 * i + 4)); }
             List<string> r = new List<string>(); for (int i = 0; i < n; i++) r.Add(o[i] ?? (\"node\" + i.ToString(\"00\"))); return r;
         }
-        void LoadFmdx(byte[] d, string texDir, double unitScale)
+        static bool IsFmdx(byte[] h) { return h.Length > 0x54 && h[0] == 'F' && h[1] == 'M' && h[2] == 'D' && h[3] == 'X'; }
+        void LoadFmdx(List<byte[]> packs, string texDir, double unitScale)
         {
-            Platform = 6; int n = L32(d, 8); Log = \"FMDX(\" + n + \" files) \";
-            List<string> paths = new List<string>(); List<byte[]> blobs = new List<byte[]>();
-            for (int i = 0; i < n; i++)
+            Platform = 6; Log = \"\";
+            List<string> paths = new List<string>(); List<byte[]> blobs = new List<byte[]>(); List<int> packOf = new List<int>();
+            for (int pk = 0; pk < packs.Count; pk++)
             {
-                int b = 0x54 + i * 0x90; string p = NStr(d, b); int off = L32(d, b + 0x80), size = L32(d, b + 0x84);
-                byte[] x = new byte[size]; Array.Copy(d, off, x, 0, size); paths.Add(p); blobs.Add(x);
+                byte[] d = packs[pk]; int n0 = L32(d, 8); Log += \"FMDX(\" + n0 + \" files) \";
+                for (int i = 0; i < n0; i++)
+                {
+                    int b = 0x54 + i * 0x90; string p = NStr(d, b); int off = L32(d, b + 0x80), size = L32(d, b + 0x84);
+                    byte[] x = new byte[size]; Array.Copy(d, off, x, 0, size); paths.Add(p); blobs.Add(x); packOf.Add(pk);
+                }
             }
+            int n = paths.Count;
             Func<string, string> fileOf = delegate (string p) { int k = p.LastIndexOf('/'); return k < 0 ? p : p.Substring(k + 1); };
             Func<string, string> dirOf = delegate (string p) { int k = p.LastIndexOf('/'); return k < 0 ? \"\" : p.Substring(0, k); };
             Dictionary<string, int> texIndex = new Dictionary<string, int>(); List<TexData> texs = new List<TexData>();
@@ -446,7 +516,7 @@ namespace CodeK
             {
                 string fn = fileOf(paths[i]); if (!fn.ToLower().EndsWith(\".uno\")) continue;
                 List<string> names = null;
-                for (int j = 0; j < n; j++) if (dirOf(paths[j]) == dirOf(paths[i]) && paths[j].ToLower().EndsWith(\".una\")) names = ParseUna(blobs[j]);
+                for (int j = 0; j < n; j++) if (packOf[j] == packOf[i] && dirOf(paths[j]) == dirOf(paths[i]) && paths[j].ToLower().EndsWith(\".una\")) names = ParseUna(blobs[j]);
                 models.Add(ParseUno(blobs[i], fn.Substring(0, fn.Length - 4), names));
             }
             // scene-wide material ids: one per (model, material)
@@ -457,13 +527,19 @@ namespace CodeK
                 foreach (int t in m.MatTex) matTex.Add(t < m.Tex.Count && texIndex.ContainsKey(m.Tex[t]) ? texIndex[m.Tex[t]] : -1);
                 foreach (int[] t in m.T) t[3] += baseM;
             }
+            foreach (NModel x in models) x.TriGroup = TriGroups(x);
             // fold the hands into the body: they share the wrist bone (same name and bind matrix)
-            NModel body = models.Find(delegate (NModel x) { return x.Name.ToLower().Contains(\"body\"); });
-            if (body != null)
+            // base = the fullest rig (the body; a hair pack's head rig when no body is loaded); parts join it by bone name
+            NModel body = null;
+            foreach (NModel x in models)
+                if (body == null || x.Parents.Count > body.Parents.Count || (x.Parents.Count == body.Parents.Count && x.Name.ToLower().Contains(\"body\") && !body.Name.ToLower().Contains(\"body\"))) body = x;
+            if (body != null && body.Parents.Count >= 50)
                 foreach (NModel part in models.ToArray())
                 {
                     if (part == body) continue;
                     Dictionary<string, int> index = new Dictionary<string, int>(); for (int b = 0; b < body.Names.Count; b++) if (!index.ContainsKey(body.Names[b])) index[body.Names[b]] = b;
+                    bool sharesAny = false; foreach (string nm in part.Names) if (index.ContainsKey(nm)) { sharesAny = true; break; }
+                    if (!sharesAny) continue;
                     HashSet<int> keep = new HashSet<int>();
                     foreach (List<KeyValuePair<int, double>> ws in part.W) foreach (KeyValuePair<int, double> kv in ws)
                         { int b = kv.Key; while (b >= 0 && !index.ContainsKey(part.Names[b])) { keep.Add(b); b = part.Parents[b]; } }
@@ -478,8 +554,12 @@ namespace CodeK
                         }
                     }
                     int bv = body.P.Count;
+                    List<string> groups = new List<string>(TriGroups(body)); groups.AddRange(TriGroups(part));
                     body.P.AddRange(part.P); body.UV.AddRange(part.UV);
                     foreach (int[] t in part.T) body.T.Add(new int[] { t[0] + bv, t[1] + bv, t[2] + bv, t[3] });
+                    body.TriGroup = groups;
+                    if (!body.Name.ToLower().Contains(\"body\") && (body.Name + \" \" + part.Name).ToLower().Contains(\"_face\"))
+                    { string[] sp = body.Name.Split('_'); body.Name = (sp.Length >= 2 ? sp[0] + \"_\" + sp[1] : body.Name) + \"_head\"; }
                     foreach (List<KeyValuePair<int, double>> ws in part.W)
                     {
                         List<KeyValuePair<int, double>> nw = new List<KeyValuePair<int, double>>();
@@ -488,10 +568,13 @@ namespace CodeK
                     }
                     models.Remove(part);
                 }
+            List<bool> matSingle = new List<bool>(); foreach (int t in matTex) matSingle.Add(false);
+            models = SplitExpressions(models, matTex, matSingle);
             List<MeshData> outm = new List<MeshData>();
             foreach (NModel m in models)
             {
                 MeshData r = new MeshData(); r.Name = m.Name; r.Kind = \"dynamic\"; r.Source = \"ninja-uno\"; r.Space = \"world\";
+                r.Hidden = m.Hidden; r.ShareSkinOf = m.Rig != null ? models.IndexOf(m.Rig) : -1;
                 int nv = m.P.Count; double s = 0.01 * unitScale;      // centimetres -> metres -> Max units
                 Gm g = new Gm(); g.Name = m.Name; g.Space = \"world\";
                 foreach (double[] p in m.P) { g.P.Add(new int[3]); g.N.Add(new double[3]); }
@@ -509,7 +592,8 @@ namespace CodeK
                 for (int i = 0; i < m.T.Count; i++) { r.Faces[i * 3] = m.T[i][0]; r.Faces[i * 3 + 1] = m.T[i][2]; r.Faces[i * 3 + 2] = m.T[i][1]; r.FaceMats[i] = m.T[i][3]; }
                 int nb = m.Parents.Count;
                 r.BoneParents = m.Parents.ToArray(); r.BoneNames = new string[nb]; r.BoneBind = new float[nb * 12];
-                for (int b = 0; b < nb; b++) { r.BoneNames[b] = m.Name + \"_\" + m.Names[b]; Array.Copy(MaxMatrix(\"world\", m.BindW[b], s), 0, r.BoneBind, b * 12, 12); }
+                string rigName = m.Rig != null ? m.Rig.Name : m.Name;
+                for (int b = 0; b < nb; b++) { r.BoneNames[b] = rigName + \"_\" + m.Names[b]; Array.Copy(MaxMatrix(\"world\", m.BindW[b], s), 0, r.BoneBind, b * 12, 12); }
                 r.WeightsPerVertex = 4; r.VertBones = new int[nv * 4]; r.VertWeights = new float[nv * 4];
                 for (int i = 0; i < nv; i++) for (int k = 0; k < 4; k++)
                 {
@@ -518,7 +602,7 @@ namespace CodeK
                 }
                 outm.Add(r); outGm.Add(new Gm()); outScale.Add(s);
             }
-            Meshes = outm.ToArray(); Textures = texs.ToArray(); MaterialTexture = matTex.ToArray();
+            Meshes = outm.ToArray(); Textures = texs.ToArray(); MaterialTexture = matTex.ToArray(); MaterialSingle = matSingle.ToArray();
         }
 
         // ------------------------------------------------------------- construction
@@ -528,7 +612,14 @@ namespace CodeK
             if (!string.IsNullOrEmpty(levelPath) && File.Exists(levelPath))
             {
                 byte[] head = File.ReadAllBytes(levelPath);
-                if (head.Length > 0x54 && head[0] == 'F' && head[1] == 'M' && head[2] == 'D' && head[3] == 'X') { LoadFmdx(head, texDir, unitScale); return; }
+                if (IsFmdx(head))
+                {
+                    // character packs: extra packs (hair, ...) may be given in the TIN / GFX slots and combine into one rig
+                    List<byte[]> packs = new List<byte[]>(); packs.Add(head);
+                    foreach (string extra in new string[] { tinPath, gfxPath })
+                        if (!string.IsNullOrEmpty(extra) && File.Exists(extra)) { byte[] x = File.ReadAllBytes(extra); if (IsFmdx(x)) packs.Add(x); }
+                    LoadFmdx(packs, texDir, unitScale); return;
+                }
                 d = Load(levelPath, out be); BigEndian = be;
                 Platform = U32(4);
                 int o = 12;
@@ -555,10 +646,16 @@ namespace CodeK
                 Func<int, int> u16 = delegate (int q) { return tbe ? BE16(t, q) : (t[q] | (t[q + 1] << 8)); };
                 int plat = u32(4), nmat = u32(8), nanim = u32(12), ntex = u32(16);
                 if (Platform == 0) Platform = plat;
-                MaterialTexture = new int[nmat];
+                int[] matTex = new int[nmat];
                 int p = 0x20;
-                for (int k = 0; k < nmat; k++) { MaterialTexture[k] = u16(p); p += 8; }
-                p += nanim * 16;
+                for (int k = 0; k < nmat; k++) { matTex[k] = u16(p); p += 8; }
+                // mesh material ids index the animation table; each entry names its first material
+                if (nanim > 0)
+                {
+                    MaterialTexture = new int[nanim];
+                    for (int k = 0; k < nanim; k++) { int mi = u16(p + 2); MaterialTexture[k] = mi < nmat ? matTex[mi] : -1; p += 16; }
+                }
+                else MaterialTexture = matTex;
                 byte[] g = null; bool gbe = false;
                 if (!string.IsNullOrEmpty(gfxPath) && File.Exists(gfxPath)) g = Load(gfxPath, out gbe);
                 if (!string.IsNullOrEmpty(texDir)) Directory.CreateDirectory(texDir);
@@ -672,25 +769,59 @@ namespace CodeK
             return o;
         }
 
+        // Front faces are clockwise: face normal = -(b-a)x(c-a). Stored per-vertex bytes are not used.
+        // The game splits vertices at texture/material seams: average (angle-weighted) over every face at the
+        // same position, leaving out faces more than CreaseDeg away from the vertex's own faces.
+        const double CreaseDeg = 60.0;
         static void ComputeNormals(Gm m)
         {
-            // front faces are clockwise: face normal = -(b-a)x(c-a). Stored per-vertex bytes are not used.
             List<double[]> P = new List<double[]>();
             for (int i = 0; i < m.P.Count; i++) P.Add(m.BindP != null ? m.BindP[i] : new double[] { m.P[i][0], m.P[i][1], m.P[i][2] });
-            double[][] acc = new double[P.Count][];
-            for (int i = 0; i < acc.Length; i++) acc[i] = new double[3];
-            foreach (int[] t in m.T)
+            int nf = m.T.Count; double[][] fn = new double[nf][]; double[][] cw = new double[nf][];
+            for (int f = 0; f < nf; f++)
             {
-                double[] a = P[t[0]], b = P[t[1]], c = P[t[2]];
+                int[] t = m.T[f]; double[] a = P[t[0]], b = P[t[1]], c = P[t[2]];
                 double ux = b[0] - a[0], uy = b[1] - a[1], uz = b[2] - a[2], vx = c[0] - a[0], vy = c[1] - a[1], vz = c[2] - a[2];
-                double nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
-                for (int k = 0; k < 3; k++) { acc[t[k]][0] -= nx; acc[t[k]][1] -= ny; acc[t[k]][2] -= nz; }
+                double nx = -(uy * vz - uz * vy), ny = -(uz * vx - ux * vz), nz = -(ux * vy - uy * vx), l = Math.Sqrt(nx * nx + ny * ny + nz * nz);
+                fn[f] = l > 1e-12 ? new double[] { nx / l, ny / l, nz / l } : null;
+                double[][] q = { a, b, c }; cw[f] = new double[3];
+                for (int k = 0; k < 3; k++)
+                {
+                    double[] p0 = q[k], p1 = q[(k + 1) % 3], p2 = q[(k + 2) % 3];
+                    double e1x = p1[0] - p0[0], e1y = p1[1] - p0[1], e1z = p1[2] - p0[2], e2x = p2[0] - p0[0], e2y = p2[1] - p0[1], e2z = p2[2] - p0[2];
+                    double l1 = Math.Sqrt(e1x * e1x + e1y * e1y + e1z * e1z), l2 = Math.Sqrt(e2x * e2x + e2y * e2y + e2z * e2z);
+                    cw[f][k] = l1 > 0 && l2 > 0 ? Math.Acos(Math.Max(-1, Math.Min(1, (e1x * e2x + e1y * e2y + e1z * e2z) / (l1 * l2)))) : 0;
+                }
             }
-            for (int i = 0; i < P.Count; i++)
+            List<int[]>[] own = new List<int[]>[P.Count]; for (int i = 0; i < P.Count; i++) own[i] = new List<int[]>();
+            Dictionary<string, List<int[]>> at = new Dictionary<string, List<int[]>>();
+            Func<double[], string> key = delegate (double[] p) { return p[0].ToString(\"R\") + \",\" + p[1].ToString(\"R\") + \",\" + p[2].ToString(\"R\"); };
+            for (int f = 0; f < nf; f++)
             {
-                double[] v = acc[i];
-                double l = Math.Sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); if (l == 0) l = 1;
-                m.N[i] = new double[] { v[0] / l, v[1] / l, v[2] / l };
+                if (fn[f] == null) continue;
+                for (int k = 0; k < 3; k++)
+                {
+                    int vi = m.T[f][k]; int[] e = { f, k }; own[vi].Add(e);
+                    string kk = key(P[vi]); if (!at.ContainsKey(kk)) at[kk] = new List<int[]>(); at[kk].Add(e);
+                }
+            }
+            double cosC = Math.Cos(CreaseDeg * Math.PI / 180);
+            for (int vi = 0; vi < P.Count; vi++)
+            {
+                double[] bs = new double[3];
+                foreach (int[] e in own[vi]) for (int i = 0; i < 3; i++) bs[i] += fn[e[0]][i] * cw[e[0]][e[1]];
+                double lb = Math.Sqrt(bs[0] * bs[0] + bs[1] * bs[1] + bs[2] * bs[2]);
+                if (lb < 1e-12) { m.N[vi] = new double[] { 0, 1, 0 }; continue; }
+                for (int i = 0; i < 3; i++) bs[i] /= lb;
+                double[] acc = new double[3]; List<int[]> list;
+                if (at.TryGetValue(key(P[vi]), out list))
+                    foreach (int[] e in list)
+                    {
+                        double[] g = fn[e[0]];
+                        if (g[0] * bs[0] + g[1] * bs[1] + g[2] * bs[2] >= cosC) for (int i = 0; i < 3; i++) acc[i] += g[i] * cw[e[0]][e[1]];
+                    }
+                double l = Math.Sqrt(acc[0] * acc[0] + acc[1] * acc[1] + acc[2] * acc[2]); if (l == 0) l = 1;
+                m.N[vi] = new double[] { acc[0] / l, acc[1] / l, acc[2] / l };
             }
         }
 
@@ -1610,14 +1741,16 @@ fn CodeK_FindCompanion folder name suffix = (
     if doesFileExist p then p else ""
 )
 
-fn CodeK_MakeMaterial sc levelName = (
+fn CodeK_MakeMaterial sc levelName doCull:true = (
     local mt = sc.MaterialTexture
+    local single = sc.MaterialSingle
     local texs = sc.Textures
     local n = amax #(1, mt.count)
     local mm = Multimaterial numsubs:n name:("CodeK_" + levelName)
     for i = 1 to n do (
         local sm = StandardMaterial name:(levelName + "_mat" + (formattedPrint (i - 1) format:"02d"))
-        sm.twoSided = true
+        -- back-face culling: the games draw only front faces; outline hulls are always single-sided
+        sm.twoSided = not (doCull or (i <= single.count and single[i]))
         sm.diffuse = white
         if i <= mt.count do (
             local ti = mt[i] + 1
@@ -1790,7 +1923,7 @@ fn CodeK_BuildMesh md mat parentNode doColors doNormals = (
     m
 )
 
-fn CodeK_Import levelPath tinPath gfxPath unitScale doWorld doDyn doTex doColors doNormals doSkin:true = (
+fn CodeK_Import levelPath tinPath gfxPath unitScale doWorld doDyn doTex doColors doNormals doSkin:true doCull:true = (
     local fac = CodeK_Init()
     if fac == undefined do return undefined
     local folder = getFilenamePath levelPath
@@ -1798,24 +1931,32 @@ fn CodeK_Import levelPath tinPath gfxPath unitScale doWorld doDyn doTex doColors
     local texDir = if doTex then (folder + levelName + "_textures\\") else ""
     local t0 = timeStamp()
     local sc = fac.Load levelPath tinPath gfxPath texDir unitScale
-    local mat = CodeK_MakeMaterial sc levelName
+    local mat = CodeK_MakeMaterial sc levelName doCull:doCull
     local root = Dummy name:("CodeK_" + levelName + "_" + (getFilenameType levelPath)) boxsize:[10,10,10]
     setUserProp root "codek_platform" sc.Platform
     setUserProp root "codek_chunks" sc.Log
     local made = #()
     CodeK_LastScene = sc
     CodeK_LastBones = #()
+    local boneSets = #()                       -- per mesh index: its bones (meshes on a shared rig reuse them)
     with redraw off (
         for mi = 1 to sc.Meshes.count do (
             local md = sc.Meshes[mi]
             if (md.Kind == "world" and doWorld) or (md.Kind == "dynamic" and doDyn) do (
                 local obj = CodeK_BuildMesh md mat root doColors doNormals
+                obj.backfacecull = doCull
                 append made obj
                 if md.BoneCount > 0 and doSkin do (
-                    local bones = CodeK_BuildBones md root unitScale
+                    local shared = md.ShareSkinOf
+                    local bones = if shared >= 0 and boneSets[shared + 1] != undefined then boneSets[shared + 1] else (
+                        local bs = CodeK_BuildBones md root unitScale
+                        append CodeK_LastBones #(mi - 1, bs)
+                        bs
+                    )
+                    boneSets[mi] = bones
                     CodeK_ApplySkin obj md bones
-                    append CodeK_LastBones #(mi - 1, bones)
                 )
+                if md.Hidden do hide obj           -- alternate face expressions (smile, failure, blush)
             )
         )
     )
@@ -1843,6 +1984,7 @@ rollout CodeK_ImporterRollout "Code K-On! Importer" width:330 (
         checkbox chkCol "Vertex colours" checked:true
         checkbox chkNrm "Explicit game normals" checked:false across:2
         checkbox chkSkin "Bones + Skin" checked:true
+        checkbox chkCull "Backface culling" checked:true tooltip:"Draw only front faces, as the games do (materials single-sided, viewport culling on)"
     )
     button btnImport "Import" width:300 height:30
     group "Animation clips (after import)" (
@@ -1856,7 +1998,15 @@ rollout CodeK_ImporterRollout "Code K-On! Importer" width:330 (
     fn autoFill p = (
         local folder = getFilenamePath p
         local nm = getFilenameFile p
-        if (toLower (getFilenameType p)) == ".bin" do (edTin.text = ""; edGfx.text = ""; return ok)   -- Ninja FMDX packs carry their own textures
+        if (toLower (getFilenameType p)) == ".bin" do (   -- Ninja FMDX packs carry their own textures; TIN/GFX may hold extra packs (hair)
+            edTin.text = ""; edGfx.text = ""
+            local m = (filterString nm "_")
+            if m.count >= 3 and (matchPattern m[m.count] pattern:"body*") do (
+                local hairs = getFiles (folder + m[1] + "_" + m[2] + "_hair*.bin")
+                if hairs.count > 0 do edTin.text = hairs[1]
+            )
+            return ok
+        )
         edTin.text = CodeK_FindCompanion folder nm "tin.pc"
         edGfx.text = CodeK_FindCompanion folder nm "gfx.pc"
     )
@@ -1865,7 +2015,7 @@ rollout CodeK_ImporterRollout "Code K-On! Importer" width:330 (
         if p != undefined do (edLevel.text = p; autoFill p)
     )
     on btnTin pressed do (
-        local p = getOpenFileName caption:"Texture directory (...tin.pc)" types:"All files (*.*)|*.*"
+        local p = getOpenFileName caption:"Texture directory (...tin.pc), or an extra character pack (hair .bin)" types:"All files (*.*)|*.*"
         if p != undefined do edTin.text = p
     )
     on btnGfx pressed do (
@@ -1875,7 +2025,7 @@ rollout CodeK_ImporterRollout "Code K-On! Importer" width:330 (
     on btnImport pressed do (
         if not doesFileExist edLevel.text then messageBox "Pick a level file first." title:"Code K-On!"
         else (
-            CodeK_Import edLevel.text edTin.text edGfx.text spScale.value chkWorld.checked chkDyn.checked chkTex.checked chkCol.checked chkNrm.checked doSkin:chkSkin.checked
+            CodeK_Import edLevel.text edTin.text edGfx.text spScale.value chkWorld.checked chkDyn.checked chkTex.checked chkCol.checked chkNrm.checked doSkin:chkSkin.checked doCull:chkCull.checked
             if CodeK_LastBones.count > 0 then (
                 local md0 = CodeK_LastScene.Meshes[CodeK_LastBones[1][1] + 1]
                 lbClips.items = for i = 1 to md0.ClipNames.count collect (md0.ClipNames[i] + "  (" + (md0.ClipFrames[i] as string) + " f)")

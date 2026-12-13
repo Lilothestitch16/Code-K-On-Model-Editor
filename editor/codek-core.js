@@ -646,16 +646,30 @@ function parseLevel(bytes) {
   return lvl;
 }
 
+const CREASE_DEG = 60;
 function computeNormals(m) {
   // right-handed Y-up, clockwise fronts (GX): face normal = -(b-a)x(c-a). Stored per-vertex bytes are not normals.
-  const acc = m.P.map(() => [0, 0, 0]);
+  // The game splits vertices at texture/material seams: average (angle-weighted) over every face at the same
+  // position, leaving out faces more than CREASE_DEG away from the vertex's own faces.
+  const P = m.P, fn = [], cw = [], key = p => p[0] + ',' + p[1] + ',' + p[2];
   for (const [a, b, c] of m.T) {
-    const A = m.P[a], B = m.P[b], C = m.P[c];
-    const u = [B[0] - A[0], B[1] - A[1], B[2] - A[2]], v = [C[0] - A[0], C[1] - A[1], C[2] - A[2]];
-    const n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
-    for (const k of [a, b, c]) for (let i = 0; i < 3; i++) acc[k][i] -= n[i];
+    const A = P[a], B = P[b], C = P[c], u = [B[0] - A[0], B[1] - A[1], B[2] - A[2]], v = [C[0] - A[0], C[1] - A[1], C[2] - A[2]];
+    const n = [-(u[1] * v[2] - u[2] * v[1]), -(u[2] * v[0] - u[0] * v[2]), -(u[0] * v[1] - u[1] * v[0])], l = Math.hypot(...n);
+    fn.push(l > 1e-12 ? n.map(x => x / l) : null);
+    cw.push([[A, B, C], [B, C, A], [C, A, B]].map(([p0, p1, p2]) => {
+      const e1 = [0, 1, 2].map(i => p1[i] - p0[i]), e2 = [0, 1, 2].map(i => p2[i] - p0[i]), l1 = Math.hypot(...e1), l2 = Math.hypot(...e2);
+      return l1 > 0 && l2 > 0 ? Math.acos(Math.max(-1, Math.min(1, (e1[0] * e2[0] + e1[1] * e2[1] + e1[2] * e2[2]) / (l1 * l2)))) : 0; }));
   }
-  m.N = acc.map(x => { const l = Math.hypot(x[0], x[1], x[2]) || 1; return [x[0] / l, x[1] / l, x[2] / l]; });
+  const own = P.map(() => []), at = new Map();
+  m.T.forEach((t, f) => { if (!fn[f]) return; for (let k = 0; k < 3; k++) { const vi = t[k], e = [f, cw[f][k]]; own[vi].push(e); const kk = key(P[vi]); if (!at.has(kk)) at.set(kk, []); at.get(kk).push(e); } });
+  const cosC = Math.cos(CREASE_DEG * Math.PI / 180);
+  m.N = P.map((p, vi) => {
+    const base = [0, 0, 0]; for (const [f, w] of own[vi]) for (let i = 0; i < 3; i++) base[i] += fn[f][i] * w;
+    const lb = Math.hypot(...base); if (lb < 1e-12) return [0, 1, 0];
+    const bn = base.map(x => x / lb), acc = [0, 0, 0];
+    for (const [f, w] of at.get(key(p)) || []) if (fn[f][0] * bn[0] + fn[f][1] * bn[1] + fn[f][2] * bn[2] >= cosC) for (let i = 0; i < 3; i++) acc[i] += fn[f][i] * w;
+    const l = Math.hypot(...acc) || 1; return acc.map(x => x / l);
+  });
 }
 
 function snapshot(m) { m.orig = { P: m.P.map(x => x.slice()), UV: m.UV.map(x => x.slice()), C: m.C.map(x => x.slice()), N: m.N.map(x => x.slice()) }; }
@@ -961,7 +975,7 @@ const NJ = (() => {
   function uvrInfo(d, off, size) {
     let o = off; while (o + 4 < off + size && !(d[o] === 85 && d[o + 1] === 86 && d[o + 2] === 82 && d[o + 3] === 84)) o++;
     const v = new DataView(d.buffer, d.byteOffset, d.byteLength), pf = d[o + 8], df = d[o + 9], w = v.getUint16(o + 12, true), h = v.getUint16(o + 14, true);
-    const bits = (df & 15) === 6 ? 4 : 8;
+    const bits = (df & 15) === 6 || (df & 15) === 8 ? 4 : 8;   // 8: 4-bit with a 32-bit palette
     return { o, pf, df, w, h, bits, n: 1 << bits, pal: o + 16, data: o + 16 + (pf === 3 ? 4 : 2) * (1 << bits), swz: !!(df & 0x80) };
   }
   function swizzle(src, w, h, bits, un) {
@@ -1039,7 +1053,7 @@ const NJ = (() => {
     }
     const subTex = []; if (nsub) { const n2 = f.u32(psub + 12), p2 = f.u32(psub + 16); for (let k = 0; k < n2; k++) subTex.push(f.u32(p2 + 4 * k)); }
     const matTex = []; for (let i = 0; i < nmat; i++) { const t = f.u32(f.u32(pmat + 8 * i + 4) + 0xBC); matTex.push(t < subTex.length ? subTex[t] : t); }
-    const m = newMesh(name, 'dynamic', 0.01); m.source = 'ninja-uno'; const W = [];
+    const m = newMesh(name, 'dynamic', 0.01); m.source = 'ninja-uno'; m.triNode = []; const W = [];
     const SZ = [0, 1, 2, 4];
     for (let s = 0; s < nsub; s++) {
       const so = psub + 20 * s, ns = f.u32(so + 4), ps = f.u32(so + 8);
@@ -1069,6 +1083,7 @@ const NJ = (() => {
             const a = o2 + t, b = a + 1, c2 = a + 2;
             if (same(m.P[a], m.P[b]) || same(m.P[b], m.P[c2]) || same(m.P[a], m.P[c2])) continue;
             m.T.push(t % 2 === 0 ? [a, c2, b, mat] : [a, b, c2, mat]);      // stored clockwise like every other mesh
+            m.triNode.push(node);
           }
           o2 += cnt;
         }
@@ -1079,10 +1094,58 @@ const NJ = (() => {
     m.texNames = tex; m.matTex = matTex;
     return m;
   }
-  function merge(meshes) {     // fold the hands into the body rig (shared wrist bone, same bind matrix)
-    const body = meshes.find(m => /body/i.test(m.name)); if (!body) return meshes;
+  // faces carry every expression at once; the plain face (+ eyes, teeth, face_parts) is the default look.
+  // Alternates become hidden meshes on the same rig; *_OL outline hulls become a visible single-sided mesh.
+  const EXPRESSIONS = [['smile_face', 'smile'], ['failure_face', 'failure'], ['hi_face', 'blush']];
+  function triGroups(m) {
+    if (m.triGroup && m.triGroup.length === m.T.length) return m.triGroup;
+    const names = m.skin.names, par = m.skin.parents;
+    return m.T.map((_, i) => {
+      let n = m.triNode ? m.triNode[i] : -1;
+      if (n >= 0 && n < names.length && /_OL$/.test(names[n])) return 'outline';
+      if (n >= 0 && n < names.length && (names[n] === 'face' || /^[RL]_eye/.test(names[n]))) return 'face';   // neutral face: own visible mesh, so expressions can be swapped
+      while (n >= 0 && n < names.length) { const hit = EXPRESSIONS.find(e => e[0] === names[n]); if (hit) return hit[1]; n = par[n]; }
+      return '';
+    });
+  }
+  function subMesh(m, keep, name) {
+    const used = [...new Set(m.T.filter((t, i) => keep[i]).flatMap(t => t.slice(0, 3)))].sort((a, b) => a - b), idx = new Map(used.map((o, n) => [o, n]));
+    const o = newMesh(name, m.kind, m.scale); o.source = m.source; o.space = m.space;
+    for (const k of ['P', 'UV', 'C', 'N', 'recs']) o[k] = used.map(i => m[k][i]);
+    o.T = m.T.filter((t, i) => keep[i]).map(t => [idx.get(t[0]), idx.get(t[1]), idx.get(t[2]), t[3]]);
+    o.triGroup = m.triGroup.filter((g, i) => keep[i]);
+    o.skin = Object.assign({}, m.skin, { weights: used.map(i => m.skin.weights[i]) }); o.skin.rig = m.skin.rig;
+    return o;
+  }
+  function splitExpressions(meshes, materials) {
+    const out = [];
+    for (const m of meshes) {
+      m.triGroup = triGroups(m);
+      const labels = ['face', 'outline', ...EXPRESSIONS.map(e => e[1])].filter(l => m.triGroup.includes(l));
+      if (!labels.length) { out.push(m); continue; }
+      out.push(subMesh(m, m.triGroup.map(g => g === ''), m.name));
+      for (const lab of labels) {
+        const x = subMesh(m, m.triGroup.map(g => g === lab), m.name + '_' + lab);
+        if (lab === 'outline') {
+          const remap = new Map();
+          for (const mt of new Set(x.T.map(t => t[3]))) { remap.set(mt, materials.length); materials.push(Object.assign({}, materials[mt], { name: materials[mt].name + ' outline', singleSided: true })); }
+          x.T.forEach(t => { t[3] = remap.get(t[3]); }); x.outline = true;
+        } else if (lab === 'face') x.expression = 'neutral';
+        else { x.expression = lab; x.hiddenDefault = true; }
+        out.push(x);
+      }
+    }
+    return out;
+  }
+  function merge(meshes) {     // fold hands/hair into the fullest rig by bone name (shared bones have identical bind matrices)
+    if (!meshes.length) return meshes;
+    const body = meshes.reduce((a, b) => (b.skin.parents.length > a.skin.parents.length || (b.skin.parents.length === a.skin.parents.length && /body/i.test(b.name) && !/body/i.test(a.name))) ? b : a);
+    if (body.skin.parents.length < 50) return meshes;
+    const merged = new Set();
     for (const part of meshes.filter(m => m !== body)) {
       const sk = body.skin, ps = part.skin, index = {}; sk.names.forEach((n, i) => { if (index[n] === undefined) index[n] = i; });
+      if (!ps.names.some(n => index[n] !== undefined)) continue;
+      merged.add(part);
       const keep = new Set(); for (const ws of ps.weights) for (const [b0] of ws) { let b = b0; while (b >= 0 && index[ps.names[b]] === undefined) { keep.add(b); b = ps.parents[b]; } }
       const remap = {};
       ps.names.forEach((n, b) => {
@@ -1091,45 +1154,57 @@ const NJ = (() => {
           sk.parents.push(np); sk.names.push(n); sk.bindWorld.push(ps.bindWorld[b]);
           const L = np < 0 ? ps.bindWorld[b] : SK.mul(SK.inv(sk.bindWorld[np]), ps.bindWorld[b]); sk.bindLocal.push(L); sk.offs.push([L[3], L[7], L[11]]); sk.lens.push(Math.hypot(L[3], L[7], L[11])); }
       });
-      const base = body.P.length;
+      const base = body.P.length, groups = triGroups(body).concat(triGroups(part));
       for (const k of ['P', 'UV', 'C', 'N', 'recs']) body[k].push(...part[k]);
-      body.T.push(...part.T.map(t => [t[0] + base, t[1] + base, t[2] + base, t[3]]));
+      body.T.push(...part.T.map(t => [t[0] + base, t[1] + base, t[2] + base, t[3]])); body.triGroup = groups;
+      if (!/body/i.test(body.name) && /_face/i.test(body.name + ' ' + part.name)) body.name = body.name.split('_').slice(0, 2).join('_') + '_head';
       sk.weights.push(...ps.weights.map(ws => ws.map(([b, w]) => [remap[b] !== undefined ? remap[b] : 0, w])));
     }
-    return [body];
+    return meshes.filter(m => !merged.has(m));
   }
-  function parse(bytes) {
-    const d = bytes.slice(), E = entries(d), textures = [], texIndex = {}, materials = [];
-    for (const e of E) if (/\.uvr$/i.test(e.name) && texIndex[e.name] === undefined) {
-      const t = decodeUvr(d, e.offset, e.size); texIndex[e.name] = textures.length;
-      textures.push({ name: e.name.replace(/\.uvr$/i, ''), width: t.width, height: t.height, rgba: t.rgba, uvr: true, info: t.info, copies: E.filter(x => x.name === e.name) });
-    }
-    let meshes = [];
-    for (const e of E) if (/\.uno$/i.test(e.name)) {
-      const ua = E.find(x => x.dir === e.dir && /\.una$/i.test(x.name));
-      const m = uno(d, e.offset, e.name.replace(/\.uno$/i, ''), ua ? una(d, ua.offset) : null);
-      const base = materials.length;
-      m.matTex.forEach((t, i) => materials.push({ texture: texIndex[m.texNames[t]] !== undefined ? texIndex[m.texNames[t]] : -1, name: `${m.name} mat${i}`, texName: m.texNames[t] }));
-      m.T.forEach(t => { t[3] += base; });
-      meshes.push(m);
-    }
-    meshes = merge(meshes);
+  // one pack, or several (body + hair + ...) combined into one character; each keeps its own bytes for saving
+  function parseMany(files) {
+    const packs = files.map(f => ({ name: f.name, data: f.bytes.slice() })), textures = [], texIndex = {}, materials = [];
+    let meshes = [], allE = [];
+    packs.forEach((pk, k) => {
+      const d = pk.data, E = entries(d); pk.entries = E; allE = allE.concat(E);
+      for (const e of E) if (/\.uvr$/i.test(e.name)) {
+        if (texIndex[e.name] === undefined) {
+          const t = decodeUvr(d, e.offset, e.size); texIndex[e.name] = textures.length;
+          textures.push({ name: e.name.replace(/\.uvr$/i, ''), width: t.width, height: t.height, rgba: t.rgba, uvr: true, info: t.info, copies: [] });
+        }
+        textures[texIndex[e.name]].copies.push(Object.assign({ pack: k }, e));
+      }
+      for (const e of E) if (/\.uno$/i.test(e.name)) {
+        const ua = E.find(x => x.dir === e.dir && /\.una$/i.test(x.name));
+        const m = uno(d, e.offset, e.name.replace(/\.uno$/i, ''), ua ? una(d, ua.offset) : null);
+        m.recs.forEach(rs => rs.forEach(r => { r.pack = k; }));
+        const base = materials.length;
+        m.matTex.forEach((t, i) => materials.push({ texture: texIndex[m.texNames[t]] !== undefined ? texIndex[m.texNames[t]] : -1, name: `${m.name} mat${i}`, texName: m.texNames[t] }));
+        m.T.forEach(t => { t[3] += base; });
+        meshes.push(m);
+      }
+    });
+    for (const m of meshes) { m.triGroup = triGroups(m); m.skin.rig = m.skin; }
+    meshes = splitExpressions(merge(meshes), materials);
     for (const m of meshes) { m.space = 'world'; computeNormals(m); snapshot(m); }
-    return { fmdx: true, data: d, le: true, platform: 6, chunks: [{ tag: 'FMDX' }], entries: E, meshes, textures, materials };
+    return { fmdx: true, packs, data: packs[0].data, le: true, platform: 6, chunks: [{ tag: 'FMDX' }], entries: allE, meshes, textures, materials };
   }
-  function write(p) {        // vertex positions / UVs and replaced textures go back into the pack
-    const d = p.data.slice(), v = new DataView(d.buffer);
+  const parse = bytes => parseMany([{ name: 'pack.bin', bytes }]);
+  function write(p) {        // vertex positions / UVs and replaced textures go back into their packs -> [[name, bytes], ...]
+    const outs = p.packs.map(pk => pk.data.slice()), views = outs.map(d => new DataView(d.buffer));
     for (const m of p.meshes) m.P.forEach((P, i) => {
       const O = m.orig, dP = neq(P, O.P[i]), dU = neq(m.UV[i], O.UV[i]); if (!dP && !dU) return;
       for (const r of m.recs[i]) {
+        const v = views[r.pack || 0];
         if (dP && r.p >= 0) for (let k = 0; k < 3; k++) v.setFloat32(r.p + 4 * k, P[k], true);
         if (dU && r.uv >= 0) { v.setFloat32(r.uv, m.UV[i][0], true); v.setFloat32(r.uv + 4, m.UV[i][1] + 1, true); }
       }
     });
-    for (const t of p.textures) if (t.dirty) for (const e of t.copies) encodeUvr(d, e.offset, e.size, t.rgba);
-    return d;
+    for (const t of p.textures) if (t.dirty) for (const e of t.copies) encodeUvr(outs[e.pack || 0], e.offset, e.size, t.rgba);
+    return p.packs.map((pk, k) => [pk.name, outs[k]]);
   }
-  return { parse, write, entries, decodeUvr, encodeUvr };
+  return { parse, parseMany, write, entries, decodeUvr, encodeUvr };
 })();
 
 G.CodeK = { NJ, SK, PLATFORM, WORLD_SCALE, DYN_SCALE, lzssDecompress, lzssCompress, loadBytes, parseLevel, writeLevel, parseTin, writeTin,

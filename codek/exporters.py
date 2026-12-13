@@ -119,10 +119,30 @@ def build_skin(m, c, s, with_clips=True):
     return xs
 
 
+
+def _match_clip(xm, name):
+    """Clip of `xm` that plays with the main rig's clip `name`: same name, or the same action after each
+    object's own prefix (WEAPON_WINGS_Flight_Begin goes with AELITA_Flight_Begin). None = hold the bind pose."""
+    for c in xm.skin.clips:
+        if c['name'] == name:
+            return c
+    for c in xm.skin.clips:
+        suf = c['name'][len(xm.name) + 1:] if c['name'].startswith(xm.name + '_') else None
+        if suf and name.endswith('_' + suf):
+            return c
+    return None
+
+
+def _clip_local(sk, clip, fr, b):
+    if clip is None:
+        return _local_mat(sk.bind_t[b], sk.bind_q[b])
+    f = min(fr, len(clip['t']) - 1)
+    return _local_mat(clip['t'][f][b], clip['q'][f][b])
+
 def build(scene, flip_uv_bottom=False, with_clips=True):
     """Convert a Scene into export-ready meshes + material list."""
     mats = {}       # material id -> dict(name, texture)
-    out = []
+    out = []; rig_cache = {}
     for m in scene.meshes:
         if not m.tris:
             continue
@@ -135,14 +155,23 @@ def build(scene, flip_uv_bottom=False, with_clips=True):
             xm.UV.append((uv[0], 1.0 + uv[1]))          # top-left origin: texture row = 1 + v
             xm.C.append(tuple(col))
         if getattr(m, 'skeleton', None) is not None and m.skeleton.bind_world:
-            xm.skin = build_skin(m, c, s, with_clips)
+            first = rig_cache.get(id(m.skeleton))
+            xm.skin = build_skin(m, c, s, with_clips and first is None)
+            if first is not None:              # same skeleton as an earlier mesh: one rig, shared bones
+                xm.skin.names = first.names; xm.skin.clips = first.clips
+            else:
+                rig_cache[id(m.skeleton)] = xm.skin
+            xm.skin.rig = id(m.skeleton)
         by = {}
         for a, b, cc, mid in m.tris:                       # game fronts are clockwise -> CCW for export
             by.setdefault(mid, []).extend((a, cc, b))
         for mid, idx in sorted(by.items()):
             tex = scene.material_texture(mid)
             name = 'mat%02d' % mid
-            mats[mid] = dict(name=name, texture=tex, id=mid)
+            single = bool(scene.materials[mid].get('single_sided')) if 0 <= mid < len(scene.materials) and isinstance(scene.materials[mid], dict) else False
+            if single:
+                name += '_outline'
+            mats[mid] = dict(name=name, texture=tex, id=mid, single_sided=single)
             xm.groups.append((name, tex, idx))
         out.append(xm)
     return out, [mats[k] for k in sorted(mats)]
@@ -215,7 +244,7 @@ def write_gltf(scene, path, binary=None, texdir='textures'):
             os.makedirs(os.path.dirname(full), exist_ok=True); open(full, 'wb').write(png)
             gl['images'].append(dict(name=t['name'], uri=rel))
         gl['textures'].append(dict(sampler=0, source=ti, name=t['name'])); img_index[ti] = ti
-    clip_anims = {}
+    clip_anims = {}; gl_rigs = {}
     mat_index = {}
     for mt in mats:
         pbr = dict(baseColorFactor=[1, 1, 1, 1], metallicFactor=0.0, roughnessFactor=1.0)
@@ -229,7 +258,7 @@ def write_gltf(scene, path, binary=None, texdir='textures'):
                 mode = dict(alphaMode='BLEND')                 # glow / soft-edged textures
             elif min(a) < 128:
                 mode = dict(alphaMode='MASK', alphaCutoff=0.5)
-        gl['materials'].append(dict(name=mt['name'], pbrMetallicRoughness=pbr, doubleSided=True, **mode))
+        gl['materials'].append(dict(name=mt['name'], pbrMetallicRoughness=pbr, doubleSided=not (mt.get('single_sided') or getattr(scene, 'cull', True)), **mode))
         mat_index[mt['name']] = len(gl['materials']) - 1
     for xm in meshes:
         n = len(xm.P)
@@ -252,7 +281,10 @@ def write_gltf(scene, path, binary=None, texdir='textures'):
             for pr in prims:
                 pr['attributes']['JOINTS_0'] = ja; pr['attributes']['WEIGHTS_0'] = wa
         gl['meshes'].append(dict(name=xm.name, primitives=prims))
-        if xm.skin:
+        if xm.skin and xm.skin.rig in gl_rigs:          # shares an already-written rig
+            gl['nodes'].append(dict(name=xm.name, mesh=len(gl['meshes']) - 1, skin=gl_rigs[xm.skin.rig]))
+            gl['scenes'][0]['nodes'].append(len(gl['nodes']) - 1)
+        elif xm.skin:
             sk = xm.skin; base = len(gl['nodes'])
             for b, nm in enumerate(sk.names):
                 gl['nodes'].append(dict(name=nm, translation=list(sk.bind_t[b]), rotation=list(sk.bind_q[b])))
@@ -265,6 +297,7 @@ def write_gltf(scene, path, binary=None, texdir='textures'):
                                                     skeleton=roots[0], inverseBindMatrices=add_acc(add_view(ibm), 5126, len(sk.names), 'MAT4')))
             gl['nodes'].append(dict(name=xm.name, mesh=len(gl['meshes']) - 1, skin=len(gl['skins']) - 1))
             gl['scenes'][0]['nodes'] += roots + [len(gl['nodes']) - 1]
+            gl_rigs[sk.rig] = len(gl['skins']) - 1
             for clip in sk.clips:
                 anim = clip_anims.setdefault(clip['name'], dict(name=clip['name'], samplers=[], channels=[]))
                 nf = len(clip['t'])
@@ -355,11 +388,14 @@ def write_dae(scene, path, texdir='textures'):
     L.append('</library_geometries>')
     # ---- skin controllers
     skinned = [(gi, xm) for gi, xm in enumerate(meshes) if xm.skin]
+    rig_gi = {}                                   # rig -> index of the first mesh using it (its joints are written once)
+    for gi, xm in skinned:
+        rig_gi.setdefault(xm.skin.rig, gi)
     if skinned:
         L.append('<library_controllers>')
         for gi, xm in skinned:
             sk = xm.skin; nb = len(sk.names); c = 'ctrl%d' % gi
-            jn = ['J%d_%d' % (gi, b) for b in range(nb)]
+            jn = ['J%d_%d' % (rig_gi[sk.rig], b) for b in range(nb)]
             wts = []; vc = []; vv = []
             for j, w in zip(sk.joints, sk.weights):
                 k = 0
@@ -381,15 +417,17 @@ def write_dae(scene, path, texdir='textures'):
         # ---- animations: every clip on one timeline, split by library_animation_clips
         L.append('<library_animations>')
         clip_ranges = []; tstart = 0.0
-        names = [cl['name'] for cl in skinned[0][1].skin.clips]
-        for ci, cname in enumerate(names):
-            nf = len(skinned[0][1].skin.clips[ci]['t']); ids = []
+        main = max(skinned, key=lambda g: len(g[1].skin.clips))[1]
+        for ci, clip0 in enumerate(main.skin.clips):
+            cname = clip0['name']; nf = len(clip0['t']); ids = []
             times = [tstart + fr / FPS for fr in range(nf)]
             for gi, xm in skinned:
-                sk = xm.skin; clip = sk.clips[ci]
+                if rig_gi[xm.skin.rig] != gi:
+                    continue
+                sk = xm.skin; clip = _match_clip(xm, cname)
                 for b in range(len(sk.names)):
                     a = 'a%d_%d_%d' % (ci, gi, b); ids.append(a)
-                    mats_ = ' '.join(_row(_local_mat(clip['t'][fr][b], clip['q'][fr][b])) for fr in range(nf))
+                    mats_ = ' '.join(_row(_clip_local(sk, clip, fr, b)) for fr in range(nf))
                     L.append('<animation id="%s"><source id="%s-in"><float_array id="%s-in-a" count="%d">%s</float_array><technique_common><accessor source="#%s-in-a" count="%d" stride="1"><param name="TIME" type="float"/></accessor></technique_common></source>'
                              % (a, a, a, nf, ' '.join('%.6f' % t for t in times), a, nf))
                     L.append('<source id="%s-out"><float_array id="%s-out-a" count="%d">%s</float_array><technique_common><accessor source="#%s-out-a" count="%d" stride="16"><param name="TRANSFORM" type="float4x4"/></accessor></technique_common></source>'
@@ -416,11 +454,12 @@ def write_dae(scene, path, texdir='textures'):
             '<instance_material symbol="%s" target="#%s"><bind_vertex_input semantic="UVMap" input_semantic="TEXCOORD" input_set="0"/></instance_material>' % (name, name)
             for name, tex, idx in xm.groups)
         if xm.skin:
-            sk = xm.skin; roots = [b for b, p in enumerate(sk.parents) if p < 0]
-            for r_ in roots:
-                L.append(joint_xml(gi, sk, r_))
+            sk = xm.skin; roots = [b for b, p in enumerate(sk.parents) if p < 0]; rg = rig_gi[sk.rig]
+            if rg == gi:
+                for r_ in roots:
+                    L.append(joint_xml(gi, sk, r_))
             L.append('<node id="node%d" name="%s" type="NODE"><instance_controller url="#ctrl%d">%s%s</instance_controller></node>'
-                     % (gi, esc(xm.name), gi, ''.join('<skeleton>#J%d_%d</skeleton>' % (gi, r_) for r_ in roots), bind))
+                     % (gi, esc(xm.name), gi, ''.join('<skeleton>#J%d_%d</skeleton>' % (rg, r_) for r_ in roots), bind))
         else:
             L.append('<node id="node%d" name="%s" type="NODE"><instance_geometry url="#geom%d">%s</instance_geometry></node>' % (gi, esc(xm.name), gi, bind))
     L.append('</visual_scene></library_visual_scenes><scene><instance_visual_scene url="#Scene"/></scene></COLLADA>')
@@ -444,10 +483,12 @@ def write_smd(scene, path, texdir='textures'):
     meshes, mats = build(scene)
     S = 100.0
     A = [[1, 0, 0, 0], [0, 0, -1, 0], [0, 1, 0, 0], [0, 0, 0, 1]]
-    nodes = [('root', -1)]; base = {}
+    nodes = [('root', -1)]; base = {}; rig_base = {}; rig_first = set()
     for gi, xm in enumerate(meshes):
         if xm.skin:
-            base[gi] = len(nodes)
+            if xm.skin.rig in rig_base:                  # shares an earlier mesh's bones
+                base[gi] = rig_base[xm.skin.rig]; continue
+            base[gi] = rig_base[xm.skin.rig] = len(nodes); rig_first.add(gi)
             for b, nm in enumerate(xm.skin.names):
                 p = xm.skin.parents[b]
                 nodes.append((nm, base[gi] + p if p >= 0 else 0))
@@ -460,7 +501,7 @@ def write_smd(scene, path, texdir='textures'):
     def frame_lines(getlocal):
         out = ['0 0 0 0 0 0 0']
         for gi, xm in enumerate(meshes):
-            if not xm.skin:
+            if not xm.skin or gi not in rig_first:
                 continue
             for b, p in enumerate(xm.skin.parents):
                 M = getlocal(xm.skin, b)
@@ -487,13 +528,16 @@ def write_smd(scene, path, texdir='textures'):
     open(path, 'w').write('\n'.join(L) + '\n')
     out = [path]
     skinned = [xm for xm in meshes if xm.skin]
+    sk_owner = {id(xm.skin): xm for xm in skinned}
     if skinned:
         stem = os.path.splitext(path)[0]
-        for ci, clip in enumerate(skinned[0].skin.clips):
+        main = max(skinned, key=lambda x: len(x.skin.clips))
+        for clip in main.skin.clips:
             A_ = head + ['skeleton']
+            match = {id(x): _match_clip(x, clip['name']) for x in skinned}
             for fr in range(len(clip['t'])):
                 A_.append('time %d' % fr)
-                A_ += frame_lines(lambda sk, b: _local_mat(sk.clips[ci]['t'][fr][b], sk.clips[ci]['q'][fr][b]))
+                A_ += frame_lines(lambda sk, b: _clip_local(sk, match[id(sk_owner[id(sk)])], fr, b))
             A_.append('end')
             ap = '%s_%s.smd' % (stem, clip['name'])
             open(ap, 'w').write('\n'.join(A_) + '\n'); out.append(ap)
@@ -644,7 +688,7 @@ def write_fbx(scene, path, texdir='textures', embed=True):
         mid_ = nid(); md = objs.add('Model', mid_, xm.name + '\x00\x01Model', 'Mesh')
         md.add('Version', 232); mp = md.add('Properties70')
         _p70(mp, 'Lcl Scaling', 'Lcl Scaling', '', 'A', 1.0, 1.0, 1.0)
-        md.add('Shading', True); md.add('Culling', 'CullingOff')
+        md.add('Shading', True); md.add('Culling', 'CullingOnCW' if getattr(scene, 'cull', True) else 'CullingOff')
         conns.add('C', 'OO', mid_, _L(0)); conns.add('C', 'OO', gid, mid_)
         for name in gnames:
             conns.add('C', 'OO', mat_ids[name], mid_)
@@ -652,10 +696,13 @@ def write_fbx(scene, path, texdir='textures', embed=True):
         if xm.skin:
             skinned.append((xm, mid_))
     counts.update(NodeAttribute=0, Deformer=0, Pose=0, AnimationStack=0, AnimationLayer=0, AnimationCurveNode=0, AnimationCurve=0)
-    stacks = {}
+    stacks = {}; rig_bones = {}
     for xm, mid_ in skinned:
         sk = xm.skin; nb = len(sk.names); bone_ids = []
-        for b in range(nb):
+        shared = sk.rig in rig_bones
+        if shared:
+            bone_ids = rig_bones[sk.rig]
+        for b in ([] if shared else range(nb)):
             aid = nid(); na = objs.add('NodeAttribute', aid, sk.names[b] + '\x00\x01NodeAttribute', 'LimbNode')
             _p70(na.add('Properties70'), 'Size', 'double', 'Number', '', 10.0); na.add('TypeFlags', 'Skeleton')
             bid = nid(); bone_ids.append(bid)
@@ -666,9 +713,10 @@ def write_fbx(scene, path, texdir='textures', embed=True):
             _p70(bp, 'Lcl Scaling', 'Lcl Scaling', '', 'A', 1.0, 1.0, 1.0)
             bm.add('Shading', True); bm.add('Culling', 'CullingOff')
             conns.add('C', 'OO', aid, bid); counts['NodeAttribute'] += 1; counts['Model'] += 1
-        for b in range(nb):
+        for b in ([] if shared else range(nb)):
             p = sk.parents[b]
             conns.add('C', 'OO', bone_ids[b], bone_ids[p] if p >= 0 else _L(0))
+        rig_bones[sk.rig] = bone_ids
         skid = nid(); sd = objs.add('Deformer', skid, xm.name + '\x00\x01Deformer', 'Skin')
         sd.add('Version', 101); sd.add('Link_DeformAcuracy', 50.0)
         conns.add('C', 'OO', skid, xm.gid); counts['Deformer'] += 1
@@ -693,7 +741,7 @@ def write_fbx(scene, path, texdir='textures', embed=True):
             Wm = sk.bind_world[b]
             pn = po.add('PoseNode'); pn.add('Node', _L(bone_ids[b])); pn.add('Matrix', ('d', [Wm[r][c] for c in range(4) for r in range(4)]))
         counts['Pose'] += 1
-        for clip in sk.clips:
+        for clip in ([] if shared else sk.clips):
             if clip['name'] not in stacks:
                 stid = nid(); lid = nid(); nf = len(clip['t'])
                 st = objs.add('AnimationStack', stid, clip['name'] + '\x00\x01AnimStack', '')
@@ -748,7 +796,11 @@ def write_fbx(scene, path, texdir='textures', embed=True):
 WRITERS = dict(obj=write_obj, gltf=write_gltf, glb=write_gltf, dae=write_dae, smd=write_smd, fbx=write_fbx)
 
 
-def export(scene, path, fmt=None, texdir='textures'):
+def export(scene, path, fmt=None, texdir='textures', cull=None):
+    """cull: back-face culling (the games draw only clockwise/front faces). Default on; pass False to export
+    every material double-sided. Ninja outline hulls are always single-sided."""
+    if cull is not None:
+        scene.cull = cull
     fmt = (fmt or os.path.splitext(path)[1][1:]).lower()
     folder = os.path.dirname(os.path.abspath(path))
     if fmt in ('obj', 'dae', 'smd', 'fbx', 'gltf'):

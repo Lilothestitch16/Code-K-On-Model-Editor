@@ -12,7 +12,7 @@ function convMat(M, c, s) {
   const R = [0, 1, 2].map(i => [0, 1, 2].map(j => M[i * 4 + j] * c[i] * c[j]));
   return { R, t: [0, 1, 2].map(i => M[i * 4 + 3] * c[i] * s) };
 }
-function buildSkin(m, c, s) {
+function buildSkin(m, c, s, withClips = true) {
   const SK = G.CodeK.SK, sk = m.skin, nb = sk.parents.length;
   const x = { names: sk.parents.map((_, b) => m.name + '_' + (sk.names ? sk.names[b] : 'Bone' + String(b).padStart(2, '0'))), parents: sk.parents.slice(),
     bind_t: [], bind_q: [], bind_world: [], inv_bind: [], joints: [], weights: [], clips: [] };
@@ -27,7 +27,7 @@ function buildSkin(m, c, s) {
     if (b1 === 255 || !w1) { x.joints.push([b0, 0, 0, 0]); x.weights.push([1, 0, 0, 0]); }
     else { const tot = (w0 + w1) || 1; x.joints.push([b0, b1, 0, 0]); x.weights.push([w0 / tot, w1 / tot, 0, 0]); }
   }
-  for (const clip of sk.clips) {
+  for (const clip of withClips ? sk.clips : []) {
     const T = [], Q = [];
     for (let fr = 0; fr < Math.max(1, clip.frames); fr++) {
       const L = SK.clipLocal(sk, clip, fr), tt = [], qq = [];
@@ -43,7 +43,7 @@ function buildSkin(m, c, s) {
   return x;
 }
 function build(scene) {
-  const out = [], mats = new Map();
+  const out = [], mats = new Map(), rigs = new Map();
   for (const m of scene.meshes) {
     if (!m.T.length || m.hidden) continue;
     const s = m.scale, c = convOf(m.space), x = { name: m.name, P: [], N: [], UV: [], C: [], groups: [], skin: null };
@@ -52,12 +52,18 @@ function build(scene) {
       const n = m.N[i] || [0, 1, 0], l = Math.hypot(...n) || 1; x.N.push([n[0] / l * c[0], n[1] / l * c[1], n[2] / l * c[2]]);
       x.UV.push([m.UV[i][0], 1 + m.UV[i][1]]); x.C.push(m.C[i]);
     });
-    if (m.skin && m.skin.bindWorld) x.skin = buildSkin(m, c, s);
+    if (m.skin && m.skin.bindWorld) {
+      const key = m.skin.rig || m.skin, first = rigs.get(key);
+      x.skin = buildSkin(m, c, s, !first);
+      if (first) { x.skin.names = first.names; x.skin.clips = first.clips; } else rigs.set(key, x.skin);   // one rig, shared bones
+      x.skin.rig = key;
+    }
     const by = new Map();
     for (const [a, b, cc, mid] of m.T) { if (!by.has(mid)) by.set(mid, []); by.get(mid).push(a, cc, b); }
     for (const [mid, idx] of [...by.entries()].sort((a, b) => a[0] - b[0])) {
-      const tex = scene.materialTexture(mid), name = 'mat' + String(mid).padStart(2, '0');
-      mats.set(mid, { name, texture: tex, id: mid }); x.groups.push({ name, tex, idx });
+      const single = scene.materialSingle ? scene.materialSingle(mid) : false;
+      const tex = scene.materialTexture(mid), name = 'mat' + String(mid).padStart(2, '0') + (single ? '_outline' : '');
+      mats.set(mid, { name, texture: tex, id: mid, single }); x.groups.push({ name, tex, idx });
     }
     out.push(x);
   }
@@ -84,7 +90,7 @@ async function gltf(scene, png, binary) {
     else { gl.images.push({ name: t.name, uri: texFile(scene, ti) }); files.push([texFile(scene, ti), p]); }
     gl.textures.push({ sampler: 0, source: gl.images.length - 1, name: t.name }); texIndex.set(ti, gl.textures.length - 1);
   }
-  const matIndex = new Map(), animMap = new Map();
+  const matIndex = new Map(), animMap = new Map(), glRigs = new Map();
   for (const mt of mats) {
     const pbr = { baseColorFactor: [1, 1, 1, 1], metallicFactor: 0, roughnessFactor: 1 };
     if (texIndex.has(mt.texture)) pbr.baseColorTexture = { index: texIndex.get(mt.texture) };
@@ -94,7 +100,7 @@ async function gltf(scene, png, binary) {
       for (let i = 3; i < a.length; i += 4) { if (a[i] > 16 && a[i] < 240) soft++; if (a[i] < mn) mn = a[i]; }
       if (soft > a.length / 4 * 0.05) mode = { alphaMode: 'BLEND' }; else if (mn < 128) mode = { alphaMode: 'MASK', alphaCutoff: 0.5 };
     }
-    gl.materials.push(Object.assign({ name: mt.name, pbrMetallicRoughness: pbr, doubleSided: true }, mode));
+    gl.materials.push(Object.assign({ name: mt.name, pbrMetallicRoughness: pbr, doubleSided: !(mt.single || scene.cull !== false) }, mode));
     matIndex.set(mt.name, gl.materials.length - 1);
   }
   for (const x of meshes) {
@@ -112,7 +118,9 @@ async function gltf(scene, png, binary) {
     const prims = x.groups.map(g => ({ attributes: Object.assign({}, attrs),
       indices: addAcc(addView(new Uint8Array(new Uint32Array(g.idx).buffer), 34963), 5125, g.idx.length, 'SCALAR'), material: matIndex.get(g.name) }));
     gl.meshes.push({ name: x.name, primitives: prims });
-    if (x.skin) {
+    if (x.skin && glRigs.has(x.skin.rig)) {        // shares an already-written rig
+      gl.nodes.push({ name: x.name, mesh: gl.meshes.length - 1, skin: glRigs.get(x.skin.rig) }); gl.scenes[0].nodes.push(gl.nodes.length - 1);
+    } else if (x.skin) {
       const sk = x.skin, base = gl.nodes.length;
       sk.names.forEach((nm, b) => gl.nodes.push({ name: nm, translation: sk.bind_t[b], rotation: sk.bind_q[b] }));
       sk.parents.forEach((p, b) => { if (p >= 0) (gl.nodes[base + p].children = gl.nodes[base + p].children || []).push(base + b); });
@@ -120,7 +128,7 @@ async function gltf(scene, png, binary) {
       const ibm = f32(sk.inv_bind.flatMap(M => [0, 1, 2, 3].flatMap(c => [0, 1, 2, 3].map(r => M[r * 4 + c]))));
       (gl.skins = gl.skins || []).push({ name: x.name + '_skin', joints: sk.names.map((_, b) => base + b), skeleton: roots[0], inverseBindMatrices: addAcc(addView(ibm), 5126, sk.names.length, 'MAT4') });
       gl.nodes.push({ name: x.name, mesh: gl.meshes.length - 1, skin: gl.skins.length - 1 });
-      gl.scenes[0].nodes.push(...roots, gl.nodes.length - 1);
+      gl.scenes[0].nodes.push(...roots, gl.nodes.length - 1); glRigs.set(sk.rig, gl.skins.length - 1);
       for (const clip of sk.clips) {
         if (!animMap.has(clip.name)) animMap.set(clip.name, { name: clip.name, samplers: [], channels: [] });
         const an = animMap.get(clip.name), nf = clip.t.length, times = Array.from({ length: nf }, (_, f) => f / FPS);
@@ -175,6 +183,14 @@ async function texFiles(scene, mats, png) {
 // ------------------------------------------------------------------ DAE
 const rowMat = M => M.map(v => +v.toPrecision(7)).join(' ');   // 4x4 row-major
 const localMat = (t, q) => { const SK = G.CodeK.SK; return SK.m4(SK.qmat(q[0], q[1], q[2], q[3]), t); };
+
+// clip of x that plays with the main rig's clip `name`: same name, or the same action after the object's own
+// prefix (WEAPON_WINGS_Flight_Begin goes with AELITA_Flight_Begin); null = hold the bind pose
+function matchClip(x, name) {
+  let c = x.skin.clips.find(c => c.name === name); if (c) return c;
+  return x.skin.clips.find(c => c.name.startsWith(x.name + '_') && name.endsWith('_' + c.name.slice(x.name.length + 1))) || null;
+}
+const clipLocal = (sk, clip, f, b) => clip ? localMat(clip.t[Math.min(f, clip.t.length - 1)][b], clip.q[Math.min(f, clip.t.length - 1)][b]) : localMat(sk.bind_t[b], sk.bind_q[b]);
 async function dae(scene, png) {
   const { meshes, mats } = build(scene); const fl = a => a.map(v => (+v).toFixed(6)).join(' ');
   const esc = s => String(s).replace(/[<>&"]/g, c => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;' })[c]);
@@ -204,10 +220,11 @@ async function dae(scene, png) {
   });
   L.push('</library_geometries>');
   const skinned = meshes.map((x, gi) => [gi, x]).filter(([, x]) => x.skin);
+  const rigGi = new Map(); for (const [gi, x] of skinned) if (!rigGi.has(x.skin.rig)) rigGi.set(x.skin.rig, gi);   // joints written once per rig
   if (skinned.length) {
     L.push('<library_controllers>');
     for (const [gi, x] of skinned) {
-      const sk = x.skin, nb = sk.names.length, c = 'ctrl' + gi, jn = sk.names.map((_, b) => `J${gi}_${b}`);
+      const sk = x.skin, nb = sk.names.length, c = 'ctrl' + gi, jn = sk.names.map((_, b) => `J${rigGi.get(sk.rig)}_${b}`);
       const wts = [], vc = [], vv = [];
       sk.joints.forEach((j, v) => { let k = 0; j.forEach((jj, q) => { const w = sk.weights[v][q]; if (w > 0) { vv.push(jj, wts.length); wts.push(w); k++; } }); vc.push(k); });
       L.push(`<controller id="${c}" name="${esc(x.name)}_skin"><skin source="#geom${gi}"><bind_shape_matrix>1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1</bind_shape_matrix>`);
@@ -219,14 +236,16 @@ async function dae(scene, png) {
     }
     L.push('</library_controllers><library_animations>');
     const ranges = []; let t0 = 0;
-    skinned[0][1].skin.clips.forEach((clip0, ci) => {
+    const main = skinned.reduce((a, b) => b[1].skin.clips.length > a[1].skin.clips.length ? b : a)[1];
+    main.skin.clips.forEach((clip0, ci) => {
       const nf = clip0.t.length, times = Array.from({ length: nf }, (_, f) => t0 + f / FPS), ids = [];
       for (const [gi, x] of skinned) {
-        const clip = x.skin.clips[ci]; if (!clip) continue;
+        if (rigGi.get(x.skin.rig) !== gi) continue;
+        const clip = matchClip(x, clip0.name);
         x.skin.names.forEach((_, b) => {
           const id = `a${ci}_${gi}_${b}`; ids.push(id);
           L.push(`<animation id="${id}"><source id="${id}-in"><float_array id="${id}-in-a" count="${nf}">${times.map(t => t.toFixed(6)).join(' ')}</float_array><technique_common><accessor source="#${id}-in-a" count="${nf}" stride="1"><param name="TIME" type="float"/></accessor></technique_common></source>`);
-          L.push(`<source id="${id}-out"><float_array id="${id}-out-a" count="${nf * 16}">${clip.t.map((_, f) => rowMat(localMat(clip.t[f][b], clip.q[f][b]))).join(' ')}</float_array><technique_common><accessor source="#${id}-out-a" count="${nf}" stride="16"><param name="TRANSFORM" type="float4x4"/></accessor></technique_common></source>`);
+          L.push(`<source id="${id}-out"><float_array id="${id}-out-a" count="${nf * 16}">${Array.from({ length: nf }, (_, f) => rowMat(clipLocal(x.skin, clip, f, b))).join(' ')}</float_array><technique_common><accessor source="#${id}-out-a" count="${nf}" stride="16"><param name="TRANSFORM" type="float4x4"/></accessor></technique_common></source>`);
           L.push(`<source id="${id}-int"><Name_array id="${id}-int-a" count="${nf}">${Array(nf).fill('LINEAR').join(' ')}</Name_array><technique_common><accessor source="#${id}-int-a" count="${nf}" stride="1"><param name="INTERPOLATION" type="name"/></accessor></technique_common></source>`);
           L.push(`<sampler id="${id}-s"><input semantic="INPUT" source="#${id}-in"/><input semantic="OUTPUT" source="#${id}-out"/><input semantic="INTERPOLATION" source="#${id}-int"/></sampler><channel source="#${id}-s" target="J${gi}_${b}/transform"/></animation>`);
         });
@@ -242,9 +261,9 @@ async function dae(scene, png) {
   meshes.forEach((x, gi) => {
     const bind = '<bind_material><technique_common>' + x.groups.map(gr => `<instance_material symbol="${gr.name}" target="#${gr.name}"><bind_vertex_input semantic="UVMap" input_semantic="TEXCOORD" input_set="0"/></instance_material>`).join('') + '</technique_common></bind_material>';
     if (x.skin) {
-      const roots = x.skin.parents.map((p, b) => p < 0 ? b : -1).filter(b => b >= 0);
-      roots.forEach(r => L.push(jointXml(gi, x.skin, r)));
-      L.push(`<node id="node${gi}" name="${esc(x.name)}" type="NODE"><instance_controller url="#ctrl${gi}">${roots.map(r => `<skeleton>#J${gi}_${r}</skeleton>`).join('')}${bind}</instance_controller></node>`);
+      const roots = x.skin.parents.map((p, b) => p < 0 ? b : -1).filter(b => b >= 0), rg = rigGi.get(x.skin.rig);
+      if (rg === gi) roots.forEach(r => L.push(jointXml(gi, x.skin, r)));
+      L.push(`<node id="node${gi}" name="${esc(x.name)}" type="NODE"><instance_controller url="#ctrl${gi}">${roots.map(r => `<skeleton>#J${rg}_${r}</skeleton>`).join('')}${bind}</instance_controller></node>`);
     } else L.push(`<node id="node${gi}" name="${esc(x.name)}" type="NODE"><instance_geometry url="#geom${gi}">${bind}</instance_geometry></node>`);
   });
   L.push('</visual_scene></library_visual_scenes><scene><instance_visual_scene url="#Scene"/></scene></COLLADA>');
@@ -260,9 +279,13 @@ async function smd(scene, png) {
   const SK = G.CodeK.SK, { meshes, mats } = build(scene), S = 100;
   const A = [1, 0, 0, 0, 0, 0, -1, 0, 0, 1, 0, 0, 0, 0, 0, 1];
   const nodes = [['root', -1]], base = {};
-  meshes.forEach((x, gi) => { if (x.skin) { base[gi] = nodes.length; x.skin.names.forEach((nm, b) => { const p = x.skin.parents[b]; nodes.push([nm, p >= 0 ? base[gi] + p : 0]); }); } });
+  const rigBase = new Map(), rigFirst = new Set();
+  meshes.forEach((x, gi) => { if (!x.skin) return;
+    if (rigBase.has(x.skin.rig)) { base[gi] = rigBase.get(x.skin.rig); return; }        // shares an earlier mesh's bones
+    base[gi] = nodes.length; rigBase.set(x.skin.rig, base[gi]); rigFirst.add(gi);
+    x.skin.names.forEach((nm, b) => { const p = x.skin.parents[b]; nodes.push([nm, p >= 0 ? base[gi] + p : 0]); }); });
   const boneLine = (i, M) => { const [rx, ry, rz] = smdEuler(M); return `${i} ${(M[3] * S).toFixed(6)} ${(M[7] * S).toFixed(6)} ${(M[11] * S).toFixed(6)} ${rx.toFixed(6)} ${ry.toFixed(6)} ${rz.toFixed(6)}`; };
-  const frameLines = get => { const o = ['0 0 0 0 0 0 0']; meshes.forEach((x, gi) => { if (!x.skin) return; x.skin.parents.forEach((p, b) => { let M = get(x.skin, b); if (p < 0) M = SK.mul(A, M); o.push(boneLine(base[gi] + b, M)); }); }); return o; };
+  const frameLines = get => { const o = ['0 0 0 0 0 0 0']; meshes.forEach((x, gi) => { if (!x.skin || !rigFirst.has(gi)) return; x.skin.parents.forEach((p, b) => { let M = get(x.skin, b); if (p < 0) M = SK.mul(A, M); o.push(boneLine(base[gi] + b, M)); }); }); return o; };
   const head = ['version 1', 'nodes', ...nodes.map(([n, p], i) => `${i} "${n}" ${p}`), 'end'];
   const L = [...head, 'skeleton', 'time 0', ...frameLines((sk, b) => localMat(sk.bind_t[b], sk.bind_q[b])), 'end', 'triangles'];
   meshes.forEach((x, gi) => {
@@ -281,10 +304,10 @@ async function smd(scene, png) {
   });
   L.push('end');
   const out = [[scene.name + '.smd', enc.encode(L.join('\n') + '\n')]];
-  const sk0 = meshes.find(x => x.skin);
-  if (sk0) sk0.skin.clips.forEach((clip, ci) => {
-    const a_ = [...head, 'skeleton'];
-    for (let f = 0; f < clip.t.length; f++) { a_.push('time ' + f); a_.push(...frameLines((sk, b) => localMat(sk.clips[ci].t[f][b], sk.clips[ci].q[f][b]))); }
+  const rigs = meshes.filter(x => x.skin), sk0 = rigs.length ? rigs.reduce((a, b) => b.skin.clips.length > a.skin.clips.length ? b : a) : null;
+  if (sk0) sk0.skin.clips.forEach(clip => {
+    const a_ = [...head, 'skeleton'], match = new Map(rigs.map(x => [x.skin, matchClip(x, clip.name)]));
+    for (let f = 0; f < clip.t.length; f++) { a_.push('time ' + f); a_.push(...frameLines((sk, b) => clipLocal(sk, match.get(sk), f, b))); }
     a_.push('end'); out.push([`${scene.name}_${clip.name}.smd`, enc.encode(a_.join('\n') + '\n')]);
   });
   const tex = (await texFiles(scene, mats, png)).map(([n, d]) => [n.replace('textures/', ''), d]);
@@ -364,7 +387,7 @@ async function fbx(scene, png) {
       layer('LayerElementMaterial', '', 'ByPolygon', 'IndexToDirect', 'Materials', { t: 'i', a: pmat }),
       N('Layer', [0], [N('Version', [100]), ...['LayerElementNormal', 'LayerElementColor', 'LayerElementUV', 'LayerElementMaterial'].map(t => N('LayerElement', [], [N('Type', [t]), N('TypedIndex', [0])]))])]));
     objs.push(N('Model', [mid, x.name + SEP + 'Model', 'Mesh'], [N('Version', [232]), N('Properties70', [], [P70('Lcl Scaling', 'Lcl Scaling', '', 'A', F(1), F(1), F(1))]),
-      N('Shading', [true]), N('Culling', ['CullingOff'])]));
+      N('Shading', [true]), N('Culling', [scene.cull !== false ? 'CullingOnCW' : 'CullingOff'])]));
     conns.push(N('C', ['OO', mid, 0n]), N('C', ['OO', gid, mid]));
     for (const g of x.groups) conns.push(N('C', ['OO', matIds.get(g.name), mid]));
     counts.Model++; counts.Geometry++;
@@ -372,9 +395,10 @@ async function fbx(scene, png) {
   }
   Object.assign(counts, { NodeAttribute: 0, Deformer: 0, Pose: 0, AnimationStack: 0, AnimationLayer: 0, AnimationCurveNode: 0, AnimationCurve: 0 });
   const stacks = new Map(), m16 = M => [0, 1, 2, 3].flatMap(c => [0, 1, 2, 3].map(r => M[r * 4 + c]));
+  const rigBones = new Map();
   for (const [x, gid, mid] of skinned) {
-    const sk = x.skin, nb = sk.names.length, boneIds = [];
-    for (let b = 0; b < nb; b++) {
+    const sk = x.skin, nb = sk.names.length, shared = rigBones.has(sk.rig), boneIds = shared ? rigBones.get(sk.rig) : [];
+    for (let b = 0; b < (shared ? 0 : nb); b++) {
       const aid = id(), bid = id(); boneIds.push(bid);
       objs.push(N('NodeAttribute', [aid, sk.names[b] + SEP + 'NodeAttribute', 'LimbNode'], [N('Properties70', [], [P70('Size', 'double', 'Number', '', F(10))]), N('TypeFlags', ['Skeleton'])]));
       objs.push(N('Model', [bid, sk.names[b] + SEP + 'Model', 'LimbNode'], [N('Version', [232]), N('Properties70', [], [
@@ -382,7 +406,7 @@ async function fbx(scene, png) {
         P70('Lcl Scaling', 'Lcl Scaling', '', 'A', F(1), F(1), F(1))]), N('Shading', [true]), N('Culling', ['CullingOff'])]));
       conns.push(N('C', ['OO', aid, bid])); counts.NodeAttribute++; counts.Model++;
     }
-    sk.parents.forEach((p, b) => conns.push(N('C', ['OO', boneIds[b], p >= 0 ? boneIds[p] : 0n])));
+    if (!shared) { sk.parents.forEach((p, b) => conns.push(N('C', ['OO', boneIds[b], p >= 0 ? boneIds[p] : 0n]))); rigBones.set(sk.rig, boneIds); }
     const skid = id(); objs.push(N('Deformer', [skid, x.name + SEP + 'Deformer', 'Skin'], [N('Version', [101]), N('Link_DeformAcuracy', [F(50)])]));
     conns.push(N('C', ['OO', skid, gid])); counts.Deformer++;
     const per = sk.names.map(() => [[], []]);
@@ -399,7 +423,7 @@ async function fbx(scene, png) {
       N('PoseNode', [], [N('Node', [mid]), N('Matrix', [{ t: 'd', a: ident }])]),
       ...boneIds.map((bid, b) => N('PoseNode', [], [N('Node', [bid]), N('Matrix', [{ t: 'd', a: m16(sk.bind_world[b]) }])]))]));
     counts.Pose++;
-    for (const clip of sk.clips) {
+    for (const clip of shared ? [] : sk.clips) {
       const nf = clip.t.length;
       if (!stacks.has(clip.name)) {
         const stid = id(), lid = id(), stop = BigInt(Math.round((nf - 1) * Number(KT) / FPS));

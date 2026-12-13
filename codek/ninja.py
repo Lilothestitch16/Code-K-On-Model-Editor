@@ -22,10 +22,11 @@ NUOB object: f32 centre[3], radius; u32 nmat, pmat, nvtx, pvtx, nprim, pprim, nn
 GE vertex type (sceGuVertexType): tc 0-1, colour 2-4, normal 5-6, position 7-8, weight 9-10,
   weight count 14-16 (count-1). Components are stored weights, uv, colour, normal, position.
 UVR texture: 'GBIX' (8), 'UVRT' u32 size, u8 palette format (1 = BGR565), u8 data format
-  (low nibble 6 = 4-bit, 0xA = 8-bit indices; 0x80 = PSP swizzled), u16 0, u16 width, u16 height,
+  (low nibble 6 = 4-bit, 8 = 4-bit with a 32-bit palette, 0xA = 8-bit indices; 0x80 = PSP swizzled), u16 0, u16 width, u16 height,
   palette, indices.
 """
 import math
+import re
 import struct
 
 from .formats import Mesh, Scene
@@ -104,7 +105,7 @@ def decode_uvr(b):
         raise ValueError('not a UVR texture')
     pf, df = b[o + 8], b[o + 9]
     w, h = struct.unpack_from('<HH', b, o + 12)
-    bits = 4 if (df & 0x0F) == 6 else 8
+    bits = 4 if (df & 0x0F) in (6, 8) else 8      # 6: 4-bit / 16-bit palette, 8: 4-bit / 32-bit palette, A: 8-bit
     n = 1 << bits
     p = o + 16
     if pf == 3:
@@ -125,7 +126,7 @@ def _uvr_info(b, off=0):
     o = b.find(b'UVRT', off)
     pf, df = b[o + 8], b[o + 9]
     w, h = struct.unpack_from('<HH', b, o + 12)
-    bits = 4 if (df & 0x0F) == 6 else 8
+    bits = 4 if (df & 0x0F) in (6, 8) else 8
     return dict(o=o, pf=pf, df=df, w=w, h=h, bits=bits, n=1 << bits, pal=o + 16,
                 data=o + 16 + (4 if pf == 3 else 2) * (1 << bits), swz=bool(df & 0x80))
 
@@ -385,63 +386,143 @@ def parse_uno(data, name, node_names=None):
                 tri = (a, c, b) if k % 2 == 0 else (a, b, c)
                 m.tris.append(tri + (st['material'],))
             o += count
+        m.meta.setdefault('tri_node', []).extend([st['node']] * (len(m.tris) - len(m.meta.get('tri_node', []))))
     m.meta['textures'] = tex_names
     m.meta['material_texture'] = mat_tex
     return m
 
 
 def load_fmdx(path, decode_textures=True, merge=True):
-    data = open(path, 'rb').read()
-    ents = fmdx_entries(data)
-    sc = Scene(); sc.platform = 6; sc.name = path.replace('\\', '/').split('/')[-1].rsplit('.', 1)[0]
-    sc.fmdx = ents; sc.notes.append('Sega Ninja FMDX pack (%d files)' % len(ents))
-    by_dir = {}
-    for e in ents:
-        by_dir.setdefault(e['path'].rsplit('/', 1)[0], []).append(e)
-    tex_index = {}
-    for e in ents:
-        if e['name'].lower().endswith('.uvr') and e['name'] not in tex_index:
-            tex_index[e['name']] = len(sc.textures)
-            if decode_textures:
-                rgba, w, h, info = decode_uvr(e['data'])
-            else:
-                rgba, w, h, info = None, 0, 0, {}
-            sc.textures.append(dict(name=e['name'].rsplit('.', 1)[0], rgba=rgba, width=w, height=h, layout='linear', header=info,
-                                    source=e['path']))
-    for e in ents:
-        if not e['name'].lower().endswith('.uno'):
-            continue
-        d = e['path'].rsplit('/', 1)[0]
-        una = [x for x in by_dir.get(d, []) if x['name'].lower().endswith('.una')]
-        names = parse_una(una[0]['data']) if una else None
-        m = parse_uno(e['data'], e['name'].rsplit('.', 1)[0], names)
-        # scene-wide materials: one per (model, material)
-        remap = {}
-        for mi, t in enumerate(m.meta['material_texture']):
-            tn = m.meta['textures'][t] if t < len(m.meta['textures']) else None
-            remap[mi] = len(sc.materials)
-            sc.materials.append(dict(texture=tex_index.get(tn, -1), name='%s_mat%d' % (m.name, mi)))
-        m.tris = [(a, b, c, remap.get(mt, mt)) for a, b, c, mt in m.tris]
-        m.meta['path'] = e['path']
-        sc.meshes.append(m)
+    """Load one FMDX pack, or several (a list): e.g. a body pack plus a hair pack make one character."""
+    paths = [path] if isinstance(path, str) else list(path)
+    sc = Scene(); sc.platform = 6
+    sc.name = '_'.join(p.replace('\\', '/').split('/')[-1].rsplit('.', 1)[0] for p in paths)
+    sc.fmdx = []; tex_index = {}
+    for path in paths:
+        data = open(path, 'rb').read()
+        ents = fmdx_entries(data)
+        sc.fmdx += ents; sc.notes.append('Sega Ninja FMDX pack %s (%d files)' % (path, len(ents)))
+        by_dir = {}
+        for e in ents:
+            by_dir.setdefault(e['path'].rsplit('/', 1)[0], []).append(e)
+        for e in ents:
+            if e['name'].lower().endswith('.uvr') and e['name'] not in tex_index:
+                tex_index[e['name']] = len(sc.textures)
+                if decode_textures:
+                    rgba, w, h, info = decode_uvr(e['data'])
+                else:
+                    rgba, w, h, info = None, 0, 0, {}
+                sc.textures.append(dict(name=e['name'].rsplit('.', 1)[0], rgba=rgba, width=w, height=h, layout='linear', header=info,
+                                        source=e['path']))
+        for e in ents:
+            if not e['name'].lower().endswith('.uno'):
+                continue
+            d = e['path'].rsplit('/', 1)[0]
+            una = [x for x in by_dir.get(d, []) if x['name'].lower().endswith('.una')]
+            names = parse_una(una[0]['data']) if una else None
+            m = parse_uno(e['data'], e['name'].rsplit('.', 1)[0], names)
+            remap = {}                                   # scene-wide materials: one per (model, material)
+            for mi, t in enumerate(m.meta['material_texture']):
+                tn = m.meta['textures'][t] if t < len(m.meta['textures']) else None
+                remap[mi] = len(sc.materials)
+                sc.materials.append(dict(texture=tex_index.get(tn, -1), name='%s_mat%d' % (m.name, mi)))
+            m.tris = [(a, b, c, remap.get(mt, mt)) for a, b, c, mt in m.tris]
+            m.meta['path'] = e['path']; m.meta['pack'] = path
+            sc.meshes.append(m)
+    for m in sc.meshes:
+        m.meta['tri_group'] = _tri_groups(m)
     if merge:
         merge_parts(sc)
+    split_expressions(sc)
     for m in sc.meshes:
         m.compute_missing_normals()
     return sc
 
 
+# Faces carry every expression at once; the game shows one by animating node visibility. The default look is
+# the plain `face` (plus eyes, teeth, `face_parts` and the `face_OL` shell). The others become separate meshes
+# on the same rig, hidden by default in the editor and the 3ds Max importer.
+EXPRESSIONS = (('smile_face', 'smile'), ('failure_face', 'failure'), ('hi_face', 'blush'))
+NEUTRAL = 'face'                      # the default face (+ its open eyes R_eye*/L_eye*) gets its own visible mesh so it can be swapped
+
+
+def _tri_groups(m):
+    if 'tri_group' in m.meta and len(m.meta['tri_group']) == len(m.tris):
+        return list(m.meta['tri_group'])
+    sk = m.skeleton; names = sk.names; out = []
+    tn = m.meta.get('tri_node', [])
+    for i in range(len(m.tris)):
+        n = tn[i] if i < len(tn) else -1
+        label = 'outline' if 0 <= n < len(names) and names[n].endswith('_OL') else ('face' if 0 <= n < len(names) and (names[n] == NEUTRAL or re.match(r'[RL]_eye', names[n])) else '')
+        while not label and 0 <= n < len(names):      # first expression node among the ancestors
+            hit = [lab for node, lab in EXPRESSIONS if names[n] == node]
+            if hit:
+                label = hit[0]; break
+            n = sk.parents[n]
+        out.append(label)
+    return out
+
+
+def _sub_mesh(m, keep, name):
+    used = sorted({i for t, k in zip(m.tris, keep) if k for i in t[:3]})
+    idx = {o: n for n, o in enumerate(used)}
+    out = Mesh(name, m.kind); out.source = m.source; out.scale = m.scale; out.space = m.space
+    out.skeleton = m.skeleton; out.skin_verts = None; out.clips = m.clips
+    out.positions = [m.positions[i] for i in used]; out.uvs = [m.uvs[i] for i in used]
+    out.colors = [m.colors[i] for i in used]; out.normals = [m.normals[i] for i in used]
+    out.skin_weights = [m.skin_weights[i] for i in used]
+    out.tris = [(idx[a], idx[b], idx[c], mt) for (a, b, c, mt), k in zip(m.tris, keep) if k]
+    out.meta = dict(m.meta); out.meta['tri_group'] = [g for g, k in zip(m.meta['tri_group'], keep) if k]
+    out.meta['tri_node'] = [g for g, k in zip(m.meta.get('tri_node', []), keep) if k]
+    out.meta['vertex_map'] = [m.meta.get('vertex_map', list(range(len(m.positions))))[i] for i in used]
+    return out
+
+
+def split_expressions(sc):
+    """Alternate expressions -> hidden meshes; `*_OL` outline hulls (inward-facing copies 0.16 cm outside
+    the face, drawn with back-face culling so only the dark rim shows) -> a visible single-sided mesh."""
+    out = []
+    for m in sc.meshes:
+        groups = m.meta.get('tri_group') or [''] * len(m.tris)
+        labels = [lab for lab in ['face', 'outline'] + [lab for _, lab in EXPRESSIONS] if lab in groups]
+        if not labels:
+            out.append(m); continue
+        base = _sub_mesh(m, [g == '' for g in groups], m.name)
+        base.meta['parts'] = m.meta.get('parts')
+        out.append(base)
+        for lab in labels:
+            x = _sub_mesh(m, [g == lab for g in groups], '%s_%s' % (m.name, lab))
+            if lab == 'outline':
+                remap = {}
+                for mt in sorted({t[3] for t in x.tris}):
+                    remap[mt] = len(sc.materials)
+                    sc.materials.append(dict(sc.materials[mt], name=sc.materials[mt].get('name', 'mat%d' % mt) + '_outline', single_sided=True))
+                x.tris = [(a, b, c, remap[mt]) for a, b, c, mt in x.tris]
+                x.meta['outline'] = True
+            elif lab != 'face':
+                x.meta['expression'] = lab; x.meta['hidden'] = True
+            else:
+                x.meta['expression'] = 'neutral'
+            out.append(x)
+    sc.meshes[:] = out
+
+
 def merge_parts(sc):
-    """Hands ship as separate models with their own rig, but share the wrist bone (LeftHand /
-    RightHand, identical bind matrix) with the body. Fold them into the body model and rig so one
-    skeleton drives the whole character; finger bones are re-parented under the body's wrists."""
-    bodies = [m for m in sc.meshes if 'body' in m.name.lower()]
-    if not bodies:
+    """Hands and hair ship as separate models with their own rigs, but share bones (wrists, head;
+    identical bind matrices) with the body. Fold them into the body model and rig by bone name so one
+    skeleton drives the whole character; bones the body lacks (fingers) are re-parented under it."""
+    if not sc.meshes:
         return
-    body = bodies[0]; sk = body.skeleton
+    # base = the model with the fullest skeleton (the body; a hair pack's head rig when no body is loaded)
+    body = max(sc.meshes, key=lambda m: (len(m.skeleton.parents), 'body' in m.name.lower()))
+    if len(body.skeleton.parents) < 50:
+        return
+    sk = body.skeleton
     for part in [m for m in sc.meshes if m is not body]:
         psk = part.skeleton
         index = {n: i for i, n in enumerate(sk.names)}
+        if not any(n in index for n in psk.names):
+            continue
         used = {b for ws in part.skin_weights for b, _ in ws}
         keep = set()
         for b in used:                                   # every used bone and its ancestors up to a shared bone
@@ -463,8 +544,13 @@ def merge_parts(sc):
                 sk.lengths.append(math.sqrt(sum(c * c for c in sk.offsets[-1])))
         base = len(body.positions)
         body.positions += part.positions; body.uvs += part.uvs; body.colors += part.colors; body.normals += part.normals
+        groups = _tri_groups(body) + _tri_groups(part)
         body.tris += [(a + base, b + base, c + base, mt) for a, b, c, mt in part.tris]
+        body.meta['tri_group'] = groups
         body.skin_weights += [[(remap.get(b, 0), w) for b, w in ws] for ws in part.skin_weights]
         body.meta.setdefault('parts', []).append(part.name)
+        if 'body' not in body.name.lower() and '_face' in (body.name + ' ' + part.name).lower():
+            body.meta.setdefault('original_name', body.name)
+            body.name = '_'.join(body.name.split('_')[:2]) + '_head'      # face + hair -> C03_MU_head
         body.meta['textures'] = body.meta['textures'] + [t for t in part.meta['textures'] if t not in body.meta['textures']]
         sc.meshes.remove(part)

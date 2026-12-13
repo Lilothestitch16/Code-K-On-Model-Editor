@@ -132,6 +132,7 @@ select,input[type=number],input[type=text]{min-height:36px;border:1.5px solid va
     <label class="tog"><input type="checkbox" id="tTex" checked>Textures</label>
     <label class="tog"><input type="checkbox" id="tCol">Vertex colours</label>
     <label class="tog"><input type="checkbox" id="tWire">Wireframe</label>
+    <label class="tog" title="Draw only front faces, as the games do. Exports follow this setting."><input type="checkbox" id="tCull" checked>Backface culling</label>
     <label class="tog"><input type="checkbox" id="tNrm">Normals</label>
     <label class="tog"><input type="checkbox" id="tGrid" checked>Grid</label>
     <label class="tog" id="tSkelWrap" hidden><input type="checkbox" id="tSkel">Skeleton</label>
@@ -835,16 +836,30 @@ function parseLevel(bytes) {
   return lvl;
 }
 
+const CREASE_DEG = 60;
 function computeNormals(m) {
   // right-handed Y-up, clockwise fronts (GX): face normal = -(b-a)x(c-a). Stored per-vertex bytes are not normals.
-  const acc = m.P.map(() => [0, 0, 0]);
+  // The game splits vertices at texture/material seams: average (angle-weighted) over every face at the same
+  // position, leaving out faces more than CREASE_DEG away from the vertex's own faces.
+  const P = m.P, fn = [], cw = [], key = p => p[0] + ',' + p[1] + ',' + p[2];
   for (const [a, b, c] of m.T) {
-    const A = m.P[a], B = m.P[b], C = m.P[c];
-    const u = [B[0] - A[0], B[1] - A[1], B[2] - A[2]], v = [C[0] - A[0], C[1] - A[1], C[2] - A[2]];
-    const n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
-    for (const k of [a, b, c]) for (let i = 0; i < 3; i++) acc[k][i] -= n[i];
+    const A = P[a], B = P[b], C = P[c], u = [B[0] - A[0], B[1] - A[1], B[2] - A[2]], v = [C[0] - A[0], C[1] - A[1], C[2] - A[2]];
+    const n = [-(u[1] * v[2] - u[2] * v[1]), -(u[2] * v[0] - u[0] * v[2]), -(u[0] * v[1] - u[1] * v[0])], l = Math.hypot(...n);
+    fn.push(l > 1e-12 ? n.map(x => x / l) : null);
+    cw.push([[A, B, C], [B, C, A], [C, A, B]].map(([p0, p1, p2]) => {
+      const e1 = [0, 1, 2].map(i => p1[i] - p0[i]), e2 = [0, 1, 2].map(i => p2[i] - p0[i]), l1 = Math.hypot(...e1), l2 = Math.hypot(...e2);
+      return l1 > 0 && l2 > 0 ? Math.acos(Math.max(-1, Math.min(1, (e1[0] * e2[0] + e1[1] * e2[1] + e1[2] * e2[2]) / (l1 * l2)))) : 0; }));
   }
-  m.N = acc.map(x => { const l = Math.hypot(x[0], x[1], x[2]) || 1; return [x[0] / l, x[1] / l, x[2] / l]; });
+  const own = P.map(() => []), at = new Map();
+  m.T.forEach((t, f) => { if (!fn[f]) return; for (let k = 0; k < 3; k++) { const vi = t[k], e = [f, cw[f][k]]; own[vi].push(e); const kk = key(P[vi]); if (!at.has(kk)) at.set(kk, []); at.get(kk).push(e); } });
+  const cosC = Math.cos(CREASE_DEG * Math.PI / 180);
+  m.N = P.map((p, vi) => {
+    const base = [0, 0, 0]; for (const [f, w] of own[vi]) for (let i = 0; i < 3; i++) base[i] += fn[f][i] * w;
+    const lb = Math.hypot(...base); if (lb < 1e-12) return [0, 1, 0];
+    const bn = base.map(x => x / lb), acc = [0, 0, 0];
+    for (const [f, w] of at.get(key(p)) || []) if (fn[f][0] * bn[0] + fn[f][1] * bn[1] + fn[f][2] * bn[2] >= cosC) for (let i = 0; i < 3; i++) acc[i] += fn[f][i] * w;
+    const l = Math.hypot(...acc) || 1; return acc.map(x => x / l);
+  });
 }
 
 function snapshot(m) { m.orig = { P: m.P.map(x => x.slice()), UV: m.UV.map(x => x.slice()), C: m.C.map(x => x.slice()), N: m.N.map(x => x.slice()) }; }
@@ -1150,7 +1165,7 @@ const NJ = (() => {
   function uvrInfo(d, off, size) {
     let o = off; while (o + 4 < off + size && !(d[o] === 85 && d[o + 1] === 86 && d[o + 2] === 82 && d[o + 3] === 84)) o++;
     const v = new DataView(d.buffer, d.byteOffset, d.byteLength), pf = d[o + 8], df = d[o + 9], w = v.getUint16(o + 12, true), h = v.getUint16(o + 14, true);
-    const bits = (df & 15) === 6 ? 4 : 8;
+    const bits = (df & 15) === 6 || (df & 15) === 8 ? 4 : 8;   // 8: 4-bit with a 32-bit palette
     return { o, pf, df, w, h, bits, n: 1 << bits, pal: o + 16, data: o + 16 + (pf === 3 ? 4 : 2) * (1 << bits), swz: !!(df & 0x80) };
   }
   function swizzle(src, w, h, bits, un) {
@@ -1228,7 +1243,7 @@ const NJ = (() => {
     }
     const subTex = []; if (nsub) { const n2 = f.u32(psub + 12), p2 = f.u32(psub + 16); for (let k = 0; k < n2; k++) subTex.push(f.u32(p2 + 4 * k)); }
     const matTex = []; for (let i = 0; i < nmat; i++) { const t = f.u32(f.u32(pmat + 8 * i + 4) + 0xBC); matTex.push(t < subTex.length ? subTex[t] : t); }
-    const m = newMesh(name, 'dynamic', 0.01); m.source = 'ninja-uno'; const W = [];
+    const m = newMesh(name, 'dynamic', 0.01); m.source = 'ninja-uno'; m.triNode = []; const W = [];
     const SZ = [0, 1, 2, 4];
     for (let s = 0; s < nsub; s++) {
       const so = psub + 20 * s, ns = f.u32(so + 4), ps = f.u32(so + 8);
@@ -1258,6 +1273,7 @@ const NJ = (() => {
             const a = o2 + t, b = a + 1, c2 = a + 2;
             if (same(m.P[a], m.P[b]) || same(m.P[b], m.P[c2]) || same(m.P[a], m.P[c2])) continue;
             m.T.push(t % 2 === 0 ? [a, c2, b, mat] : [a, b, c2, mat]);      // stored clockwise like every other mesh
+            m.triNode.push(node);
           }
           o2 += cnt;
         }
@@ -1268,10 +1284,58 @@ const NJ = (() => {
     m.texNames = tex; m.matTex = matTex;
     return m;
   }
-  function merge(meshes) {     // fold the hands into the body rig (shared wrist bone, same bind matrix)
-    const body = meshes.find(m => /body/i.test(m.name)); if (!body) return meshes;
+  // faces carry every expression at once; the plain face (+ eyes, teeth, face_parts) is the default look.
+  // Alternates become hidden meshes on the same rig; *_OL outline hulls become a visible single-sided mesh.
+  const EXPRESSIONS = [['smile_face', 'smile'], ['failure_face', 'failure'], ['hi_face', 'blush']];
+  function triGroups(m) {
+    if (m.triGroup && m.triGroup.length === m.T.length) return m.triGroup;
+    const names = m.skin.names, par = m.skin.parents;
+    return m.T.map((_, i) => {
+      let n = m.triNode ? m.triNode[i] : -1;
+      if (n >= 0 && n < names.length && /_OL$/.test(names[n])) return 'outline';
+      if (n >= 0 && n < names.length && (names[n] === 'face' || /^[RL]_eye/.test(names[n]))) return 'face';   // neutral face: own visible mesh, so expressions can be swapped
+      while (n >= 0 && n < names.length) { const hit = EXPRESSIONS.find(e => e[0] === names[n]); if (hit) return hit[1]; n = par[n]; }
+      return '';
+    });
+  }
+  function subMesh(m, keep, name) {
+    const used = [...new Set(m.T.filter((t, i) => keep[i]).flatMap(t => t.slice(0, 3)))].sort((a, b) => a - b), idx = new Map(used.map((o, n) => [o, n]));
+    const o = newMesh(name, m.kind, m.scale); o.source = m.source; o.space = m.space;
+    for (const k of ['P', 'UV', 'C', 'N', 'recs']) o[k] = used.map(i => m[k][i]);
+    o.T = m.T.filter((t, i) => keep[i]).map(t => [idx.get(t[0]), idx.get(t[1]), idx.get(t[2]), t[3]]);
+    o.triGroup = m.triGroup.filter((g, i) => keep[i]);
+    o.skin = Object.assign({}, m.skin, { weights: used.map(i => m.skin.weights[i]) }); o.skin.rig = m.skin.rig;
+    return o;
+  }
+  function splitExpressions(meshes, materials) {
+    const out = [];
+    for (const m of meshes) {
+      m.triGroup = triGroups(m);
+      const labels = ['face', 'outline', ...EXPRESSIONS.map(e => e[1])].filter(l => m.triGroup.includes(l));
+      if (!labels.length) { out.push(m); continue; }
+      out.push(subMesh(m, m.triGroup.map(g => g === ''), m.name));
+      for (const lab of labels) {
+        const x = subMesh(m, m.triGroup.map(g => g === lab), m.name + '_' + lab);
+        if (lab === 'outline') {
+          const remap = new Map();
+          for (const mt of new Set(x.T.map(t => t[3]))) { remap.set(mt, materials.length); materials.push(Object.assign({}, materials[mt], { name: materials[mt].name + ' outline', singleSided: true })); }
+          x.T.forEach(t => { t[3] = remap.get(t[3]); }); x.outline = true;
+        } else if (lab === 'face') x.expression = 'neutral';
+        else { x.expression = lab; x.hiddenDefault = true; }
+        out.push(x);
+      }
+    }
+    return out;
+  }
+  function merge(meshes) {     // fold hands/hair into the fullest rig by bone name (shared bones have identical bind matrices)
+    if (!meshes.length) return meshes;
+    const body = meshes.reduce((a, b) => (b.skin.parents.length > a.skin.parents.length || (b.skin.parents.length === a.skin.parents.length && /body/i.test(b.name) && !/body/i.test(a.name))) ? b : a);
+    if (body.skin.parents.length < 50) return meshes;
+    const merged = new Set();
     for (const part of meshes.filter(m => m !== body)) {
       const sk = body.skin, ps = part.skin, index = {}; sk.names.forEach((n, i) => { if (index[n] === undefined) index[n] = i; });
+      if (!ps.names.some(n => index[n] !== undefined)) continue;
+      merged.add(part);
       const keep = new Set(); for (const ws of ps.weights) for (const [b0] of ws) { let b = b0; while (b >= 0 && index[ps.names[b]] === undefined) { keep.add(b); b = ps.parents[b]; } }
       const remap = {};
       ps.names.forEach((n, b) => {
@@ -1280,45 +1344,57 @@ const NJ = (() => {
           sk.parents.push(np); sk.names.push(n); sk.bindWorld.push(ps.bindWorld[b]);
           const L = np < 0 ? ps.bindWorld[b] : SK.mul(SK.inv(sk.bindWorld[np]), ps.bindWorld[b]); sk.bindLocal.push(L); sk.offs.push([L[3], L[7], L[11]]); sk.lens.push(Math.hypot(L[3], L[7], L[11])); }
       });
-      const base = body.P.length;
+      const base = body.P.length, groups = triGroups(body).concat(triGroups(part));
       for (const k of ['P', 'UV', 'C', 'N', 'recs']) body[k].push(...part[k]);
-      body.T.push(...part.T.map(t => [t[0] + base, t[1] + base, t[2] + base, t[3]]));
+      body.T.push(...part.T.map(t => [t[0] + base, t[1] + base, t[2] + base, t[3]])); body.triGroup = groups;
+      if (!/body/i.test(body.name) && /_face/i.test(body.name + ' ' + part.name)) body.name = body.name.split('_').slice(0, 2).join('_') + '_head';
       sk.weights.push(...ps.weights.map(ws => ws.map(([b, w]) => [remap[b] !== undefined ? remap[b] : 0, w])));
     }
-    return [body];
+    return meshes.filter(m => !merged.has(m));
   }
-  function parse(bytes) {
-    const d = bytes.slice(), E = entries(d), textures = [], texIndex = {}, materials = [];
-    for (const e of E) if (/\.uvr$/i.test(e.name) && texIndex[e.name] === undefined) {
-      const t = decodeUvr(d, e.offset, e.size); texIndex[e.name] = textures.length;
-      textures.push({ name: e.name.replace(/\.uvr$/i, ''), width: t.width, height: t.height, rgba: t.rgba, uvr: true, info: t.info, copies: E.filter(x => x.name === e.name) });
-    }
-    let meshes = [];
-    for (const e of E) if (/\.uno$/i.test(e.name)) {
-      const ua = E.find(x => x.dir === e.dir && /\.una$/i.test(x.name));
-      const m = uno(d, e.offset, e.name.replace(/\.uno$/i, ''), ua ? una(d, ua.offset) : null);
-      const base = materials.length;
-      m.matTex.forEach((t, i) => materials.push({ texture: texIndex[m.texNames[t]] !== undefined ? texIndex[m.texNames[t]] : -1, name: `${m.name} mat${i}`, texName: m.texNames[t] }));
-      m.T.forEach(t => { t[3] += base; });
-      meshes.push(m);
-    }
-    meshes = merge(meshes);
+  // one pack, or several (body + hair + ...) combined into one character; each keeps its own bytes for saving
+  function parseMany(files) {
+    const packs = files.map(f => ({ name: f.name, data: f.bytes.slice() })), textures = [], texIndex = {}, materials = [];
+    let meshes = [], allE = [];
+    packs.forEach((pk, k) => {
+      const d = pk.data, E = entries(d); pk.entries = E; allE = allE.concat(E);
+      for (const e of E) if (/\.uvr$/i.test(e.name)) {
+        if (texIndex[e.name] === undefined) {
+          const t = decodeUvr(d, e.offset, e.size); texIndex[e.name] = textures.length;
+          textures.push({ name: e.name.replace(/\.uvr$/i, ''), width: t.width, height: t.height, rgba: t.rgba, uvr: true, info: t.info, copies: [] });
+        }
+        textures[texIndex[e.name]].copies.push(Object.assign({ pack: k }, e));
+      }
+      for (const e of E) if (/\.uno$/i.test(e.name)) {
+        const ua = E.find(x => x.dir === e.dir && /\.una$/i.test(x.name));
+        const m = uno(d, e.offset, e.name.replace(/\.uno$/i, ''), ua ? una(d, ua.offset) : null);
+        m.recs.forEach(rs => rs.forEach(r => { r.pack = k; }));
+        const base = materials.length;
+        m.matTex.forEach((t, i) => materials.push({ texture: texIndex[m.texNames[t]] !== undefined ? texIndex[m.texNames[t]] : -1, name: `${m.name} mat${i}`, texName: m.texNames[t] }));
+        m.T.forEach(t => { t[3] += base; });
+        meshes.push(m);
+      }
+    });
+    for (const m of meshes) { m.triGroup = triGroups(m); m.skin.rig = m.skin; }
+    meshes = splitExpressions(merge(meshes), materials);
     for (const m of meshes) { m.space = 'world'; computeNormals(m); snapshot(m); }
-    return { fmdx: true, data: d, le: true, platform: 6, chunks: [{ tag: 'FMDX' }], entries: E, meshes, textures, materials };
+    return { fmdx: true, packs, data: packs[0].data, le: true, platform: 6, chunks: [{ tag: 'FMDX' }], entries: allE, meshes, textures, materials };
   }
-  function write(p) {        // vertex positions / UVs and replaced textures go back into the pack
-    const d = p.data.slice(), v = new DataView(d.buffer);
+  const parse = bytes => parseMany([{ name: 'pack.bin', bytes }]);
+  function write(p) {        // vertex positions / UVs and replaced textures go back into their packs -> [[name, bytes], ...]
+    const outs = p.packs.map(pk => pk.data.slice()), views = outs.map(d => new DataView(d.buffer));
     for (const m of p.meshes) m.P.forEach((P, i) => {
       const O = m.orig, dP = neq(P, O.P[i]), dU = neq(m.UV[i], O.UV[i]); if (!dP && !dU) return;
       for (const r of m.recs[i]) {
+        const v = views[r.pack || 0];
         if (dP && r.p >= 0) for (let k = 0; k < 3; k++) v.setFloat32(r.p + 4 * k, P[k], true);
         if (dU && r.uv >= 0) { v.setFloat32(r.uv, m.UV[i][0], true); v.setFloat32(r.uv + 4, m.UV[i][1] + 1, true); }
       }
     });
-    for (const t of p.textures) if (t.dirty) for (const e of t.copies) encodeUvr(d, e.offset, e.size, t.rgba);
-    return d;
+    for (const t of p.textures) if (t.dirty) for (const e of t.copies) encodeUvr(outs[e.pack || 0], e.offset, e.size, t.rgba);
+    return p.packs.map((pk, k) => [pk.name, outs[k]]);
   }
-  return { parse, write, entries, decodeUvr, encodeUvr };
+  return { parse, parseMany, write, entries, decodeUvr, encodeUvr };
 })();
 
 G.CodeK = { NJ, SK, PLATFORM, WORLD_SCALE, DYN_SCALE, lzssDecompress, lzssCompress, loadBytes, parseLevel, writeLevel, parseTin, writeTin,
@@ -1341,7 +1417,7 @@ function convMat(M, c, s) {
   const R = [0, 1, 2].map(i => [0, 1, 2].map(j => M[i * 4 + j] * c[i] * c[j]));
   return { R, t: [0, 1, 2].map(i => M[i * 4 + 3] * c[i] * s) };
 }
-function buildSkin(m, c, s) {
+function buildSkin(m, c, s, withClips = true) {
   const SK = G.CodeK.SK, sk = m.skin, nb = sk.parents.length;
   const x = { names: sk.parents.map((_, b) => m.name + '_' + (sk.names ? sk.names[b] : 'Bone' + String(b).padStart(2, '0'))), parents: sk.parents.slice(),
     bind_t: [], bind_q: [], bind_world: [], inv_bind: [], joints: [], weights: [], clips: [] };
@@ -1356,7 +1432,7 @@ function buildSkin(m, c, s) {
     if (b1 === 255 || !w1) { x.joints.push([b0, 0, 0, 0]); x.weights.push([1, 0, 0, 0]); }
     else { const tot = (w0 + w1) || 1; x.joints.push([b0, b1, 0, 0]); x.weights.push([w0 / tot, w1 / tot, 0, 0]); }
   }
-  for (const clip of sk.clips) {
+  for (const clip of withClips ? sk.clips : []) {
     const T = [], Q = [];
     for (let fr = 0; fr < Math.max(1, clip.frames); fr++) {
       const L = SK.clipLocal(sk, clip, fr), tt = [], qq = [];
@@ -1372,7 +1448,7 @@ function buildSkin(m, c, s) {
   return x;
 }
 function build(scene) {
-  const out = [], mats = new Map();
+  const out = [], mats = new Map(), rigs = new Map();
   for (const m of scene.meshes) {
     if (!m.T.length || m.hidden) continue;
     const s = m.scale, c = convOf(m.space), x = { name: m.name, P: [], N: [], UV: [], C: [], groups: [], skin: null };
@@ -1381,12 +1457,18 @@ function build(scene) {
       const n = m.N[i] || [0, 1, 0], l = Math.hypot(...n) || 1; x.N.push([n[0] / l * c[0], n[1] / l * c[1], n[2] / l * c[2]]);
       x.UV.push([m.UV[i][0], 1 + m.UV[i][1]]); x.C.push(m.C[i]);
     });
-    if (m.skin && m.skin.bindWorld) x.skin = buildSkin(m, c, s);
+    if (m.skin && m.skin.bindWorld) {
+      const key = m.skin.rig || m.skin, first = rigs.get(key);
+      x.skin = buildSkin(m, c, s, !first);
+      if (first) { x.skin.names = first.names; x.skin.clips = first.clips; } else rigs.set(key, x.skin);   // one rig, shared bones
+      x.skin.rig = key;
+    }
     const by = new Map();
     for (const [a, b, cc, mid] of m.T) { if (!by.has(mid)) by.set(mid, []); by.get(mid).push(a, cc, b); }
     for (const [mid, idx] of [...by.entries()].sort((a, b) => a[0] - b[0])) {
-      const tex = scene.materialTexture(mid), name = 'mat' + String(mid).padStart(2, '0');
-      mats.set(mid, { name, texture: tex, id: mid }); x.groups.push({ name, tex, idx });
+      const single = scene.materialSingle ? scene.materialSingle(mid) : false;
+      const tex = scene.materialTexture(mid), name = 'mat' + String(mid).padStart(2, '0') + (single ? '_outline' : '');
+      mats.set(mid, { name, texture: tex, id: mid, single }); x.groups.push({ name, tex, idx });
     }
     out.push(x);
   }
@@ -1413,7 +1495,7 @@ async function gltf(scene, png, binary) {
     else { gl.images.push({ name: t.name, uri: texFile(scene, ti) }); files.push([texFile(scene, ti), p]); }
     gl.textures.push({ sampler: 0, source: gl.images.length - 1, name: t.name }); texIndex.set(ti, gl.textures.length - 1);
   }
-  const matIndex = new Map(), animMap = new Map();
+  const matIndex = new Map(), animMap = new Map(), glRigs = new Map();
   for (const mt of mats) {
     const pbr = { baseColorFactor: [1, 1, 1, 1], metallicFactor: 0, roughnessFactor: 1 };
     if (texIndex.has(mt.texture)) pbr.baseColorTexture = { index: texIndex.get(mt.texture) };
@@ -1423,7 +1505,7 @@ async function gltf(scene, png, binary) {
       for (let i = 3; i < a.length; i += 4) { if (a[i] > 16 && a[i] < 240) soft++; if (a[i] < mn) mn = a[i]; }
       if (soft > a.length / 4 * 0.05) mode = { alphaMode: 'BLEND' }; else if (mn < 128) mode = { alphaMode: 'MASK', alphaCutoff: 0.5 };
     }
-    gl.materials.push(Object.assign({ name: mt.name, pbrMetallicRoughness: pbr, doubleSided: true }, mode));
+    gl.materials.push(Object.assign({ name: mt.name, pbrMetallicRoughness: pbr, doubleSided: !(mt.single || scene.cull !== false) }, mode));
     matIndex.set(mt.name, gl.materials.length - 1);
   }
   for (const x of meshes) {
@@ -1441,7 +1523,9 @@ async function gltf(scene, png, binary) {
     const prims = x.groups.map(g => ({ attributes: Object.assign({}, attrs),
       indices: addAcc(addView(new Uint8Array(new Uint32Array(g.idx).buffer), 34963), 5125, g.idx.length, 'SCALAR'), material: matIndex.get(g.name) }));
     gl.meshes.push({ name: x.name, primitives: prims });
-    if (x.skin) {
+    if (x.skin && glRigs.has(x.skin.rig)) {        // shares an already-written rig
+      gl.nodes.push({ name: x.name, mesh: gl.meshes.length - 1, skin: glRigs.get(x.skin.rig) }); gl.scenes[0].nodes.push(gl.nodes.length - 1);
+    } else if (x.skin) {
       const sk = x.skin, base = gl.nodes.length;
       sk.names.forEach((nm, b) => gl.nodes.push({ name: nm, translation: sk.bind_t[b], rotation: sk.bind_q[b] }));
       sk.parents.forEach((p, b) => { if (p >= 0) (gl.nodes[base + p].children = gl.nodes[base + p].children || []).push(base + b); });
@@ -1449,7 +1533,7 @@ async function gltf(scene, png, binary) {
       const ibm = f32(sk.inv_bind.flatMap(M => [0, 1, 2, 3].flatMap(c => [0, 1, 2, 3].map(r => M[r * 4 + c]))));
       (gl.skins = gl.skins || []).push({ name: x.name + '_skin', joints: sk.names.map((_, b) => base + b), skeleton: roots[0], inverseBindMatrices: addAcc(addView(ibm), 5126, sk.names.length, 'MAT4') });
       gl.nodes.push({ name: x.name, mesh: gl.meshes.length - 1, skin: gl.skins.length - 1 });
-      gl.scenes[0].nodes.push(...roots, gl.nodes.length - 1);
+      gl.scenes[0].nodes.push(...roots, gl.nodes.length - 1); glRigs.set(sk.rig, gl.skins.length - 1);
       for (const clip of sk.clips) {
         if (!animMap.has(clip.name)) animMap.set(clip.name, { name: clip.name, samplers: [], channels: [] });
         const an = animMap.get(clip.name), nf = clip.t.length, times = Array.from({ length: nf }, (_, f) => f / FPS);
@@ -1504,6 +1588,14 @@ async function texFiles(scene, mats, png) {
 // ------------------------------------------------------------------ DAE
 const rowMat = M => M.map(v => +v.toPrecision(7)).join(' ');   // 4x4 row-major
 const localMat = (t, q) => { const SK = G.CodeK.SK; return SK.m4(SK.qmat(q[0], q[1], q[2], q[3]), t); };
+
+// clip of x that plays with the main rig's clip `name`: same name, or the same action after the object's own
+// prefix (WEAPON_WINGS_Flight_Begin goes with AELITA_Flight_Begin); null = hold the bind pose
+function matchClip(x, name) {
+  let c = x.skin.clips.find(c => c.name === name); if (c) return c;
+  return x.skin.clips.find(c => c.name.startsWith(x.name + '_') && name.endsWith('_' + c.name.slice(x.name.length + 1))) || null;
+}
+const clipLocal = (sk, clip, f, b) => clip ? localMat(clip.t[Math.min(f, clip.t.length - 1)][b], clip.q[Math.min(f, clip.t.length - 1)][b]) : localMat(sk.bind_t[b], sk.bind_q[b]);
 async function dae(scene, png) {
   const { meshes, mats } = build(scene); const fl = a => a.map(v => (+v).toFixed(6)).join(' ');
   const esc = s => String(s).replace(/[<>&"]/g, c => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;' })[c]);
@@ -1533,10 +1625,11 @@ async function dae(scene, png) {
   });
   L.push('</library_geometries>');
   const skinned = meshes.map((x, gi) => [gi, x]).filter(([, x]) => x.skin);
+  const rigGi = new Map(); for (const [gi, x] of skinned) if (!rigGi.has(x.skin.rig)) rigGi.set(x.skin.rig, gi);   // joints written once per rig
   if (skinned.length) {
     L.push('<library_controllers>');
     for (const [gi, x] of skinned) {
-      const sk = x.skin, nb = sk.names.length, c = 'ctrl' + gi, jn = sk.names.map((_, b) => `J${gi}_${b}`);
+      const sk = x.skin, nb = sk.names.length, c = 'ctrl' + gi, jn = sk.names.map((_, b) => `J${rigGi.get(sk.rig)}_${b}`);
       const wts = [], vc = [], vv = [];
       sk.joints.forEach((j, v) => { let k = 0; j.forEach((jj, q) => { const w = sk.weights[v][q]; if (w > 0) { vv.push(jj, wts.length); wts.push(w); k++; } }); vc.push(k); });
       L.push(`<controller id="${c}" name="${esc(x.name)}_skin"><skin source="#geom${gi}"><bind_shape_matrix>1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1</bind_shape_matrix>`);
@@ -1548,14 +1641,16 @@ async function dae(scene, png) {
     }
     L.push('</library_controllers><library_animations>');
     const ranges = []; let t0 = 0;
-    skinned[0][1].skin.clips.forEach((clip0, ci) => {
+    const main = skinned.reduce((a, b) => b[1].skin.clips.length > a[1].skin.clips.length ? b : a)[1];
+    main.skin.clips.forEach((clip0, ci) => {
       const nf = clip0.t.length, times = Array.from({ length: nf }, (_, f) => t0 + f / FPS), ids = [];
       for (const [gi, x] of skinned) {
-        const clip = x.skin.clips[ci]; if (!clip) continue;
+        if (rigGi.get(x.skin.rig) !== gi) continue;
+        const clip = matchClip(x, clip0.name);
         x.skin.names.forEach((_, b) => {
           const id = `a${ci}_${gi}_${b}`; ids.push(id);
           L.push(`<animation id="${id}"><source id="${id}-in"><float_array id="${id}-in-a" count="${nf}">${times.map(t => t.toFixed(6)).join(' ')}</float_array><technique_common><accessor source="#${id}-in-a" count="${nf}" stride="1"><param name="TIME" type="float"/></accessor></technique_common></source>`);
-          L.push(`<source id="${id}-out"><float_array id="${id}-out-a" count="${nf * 16}">${clip.t.map((_, f) => rowMat(localMat(clip.t[f][b], clip.q[f][b]))).join(' ')}</float_array><technique_common><accessor source="#${id}-out-a" count="${nf}" stride="16"><param name="TRANSFORM" type="float4x4"/></accessor></technique_common></source>`);
+          L.push(`<source id="${id}-out"><float_array id="${id}-out-a" count="${nf * 16}">${Array.from({ length: nf }, (_, f) => rowMat(clipLocal(x.skin, clip, f, b))).join(' ')}</float_array><technique_common><accessor source="#${id}-out-a" count="${nf}" stride="16"><param name="TRANSFORM" type="float4x4"/></accessor></technique_common></source>`);
           L.push(`<source id="${id}-int"><Name_array id="${id}-int-a" count="${nf}">${Array(nf).fill('LINEAR').join(' ')}</Name_array><technique_common><accessor source="#${id}-int-a" count="${nf}" stride="1"><param name="INTERPOLATION" type="name"/></accessor></technique_common></source>`);
           L.push(`<sampler id="${id}-s"><input semantic="INPUT" source="#${id}-in"/><input semantic="OUTPUT" source="#${id}-out"/><input semantic="INTERPOLATION" source="#${id}-int"/></sampler><channel source="#${id}-s" target="J${gi}_${b}/transform"/></animation>`);
         });
@@ -1571,9 +1666,9 @@ async function dae(scene, png) {
   meshes.forEach((x, gi) => {
     const bind = '<bind_material><technique_common>' + x.groups.map(gr => `<instance_material symbol="${gr.name}" target="#${gr.name}"><bind_vertex_input semantic="UVMap" input_semantic="TEXCOORD" input_set="0"/></instance_material>`).join('') + '</technique_common></bind_material>';
     if (x.skin) {
-      const roots = x.skin.parents.map((p, b) => p < 0 ? b : -1).filter(b => b >= 0);
-      roots.forEach(r => L.push(jointXml(gi, x.skin, r)));
-      L.push(`<node id="node${gi}" name="${esc(x.name)}" type="NODE"><instance_controller url="#ctrl${gi}">${roots.map(r => `<skeleton>#J${gi}_${r}</skeleton>`).join('')}${bind}</instance_controller></node>`);
+      const roots = x.skin.parents.map((p, b) => p < 0 ? b : -1).filter(b => b >= 0), rg = rigGi.get(x.skin.rig);
+      if (rg === gi) roots.forEach(r => L.push(jointXml(gi, x.skin, r)));
+      L.push(`<node id="node${gi}" name="${esc(x.name)}" type="NODE"><instance_controller url="#ctrl${gi}">${roots.map(r => `<skeleton>#J${rg}_${r}</skeleton>`).join('')}${bind}</instance_controller></node>`);
     } else L.push(`<node id="node${gi}" name="${esc(x.name)}" type="NODE"><instance_geometry url="#geom${gi}">${bind}</instance_geometry></node>`);
   });
   L.push('</visual_scene></library_visual_scenes><scene><instance_visual_scene url="#Scene"/></scene></COLLADA>');
@@ -1589,9 +1684,13 @@ async function smd(scene, png) {
   const SK = G.CodeK.SK, { meshes, mats } = build(scene), S = 100;
   const A = [1, 0, 0, 0, 0, 0, -1, 0, 0, 1, 0, 0, 0, 0, 0, 1];
   const nodes = [['root', -1]], base = {};
-  meshes.forEach((x, gi) => { if (x.skin) { base[gi] = nodes.length; x.skin.names.forEach((nm, b) => { const p = x.skin.parents[b]; nodes.push([nm, p >= 0 ? base[gi] + p : 0]); }); } });
+  const rigBase = new Map(), rigFirst = new Set();
+  meshes.forEach((x, gi) => { if (!x.skin) return;
+    if (rigBase.has(x.skin.rig)) { base[gi] = rigBase.get(x.skin.rig); return; }        // shares an earlier mesh's bones
+    base[gi] = nodes.length; rigBase.set(x.skin.rig, base[gi]); rigFirst.add(gi);
+    x.skin.names.forEach((nm, b) => { const p = x.skin.parents[b]; nodes.push([nm, p >= 0 ? base[gi] + p : 0]); }); });
   const boneLine = (i, M) => { const [rx, ry, rz] = smdEuler(M); return `${i} ${(M[3] * S).toFixed(6)} ${(M[7] * S).toFixed(6)} ${(M[11] * S).toFixed(6)} ${rx.toFixed(6)} ${ry.toFixed(6)} ${rz.toFixed(6)}`; };
-  const frameLines = get => { const o = ['0 0 0 0 0 0 0']; meshes.forEach((x, gi) => { if (!x.skin) return; x.skin.parents.forEach((p, b) => { let M = get(x.skin, b); if (p < 0) M = SK.mul(A, M); o.push(boneLine(base[gi] + b, M)); }); }); return o; };
+  const frameLines = get => { const o = ['0 0 0 0 0 0 0']; meshes.forEach((x, gi) => { if (!x.skin || !rigFirst.has(gi)) return; x.skin.parents.forEach((p, b) => { let M = get(x.skin, b); if (p < 0) M = SK.mul(A, M); o.push(boneLine(base[gi] + b, M)); }); }); return o; };
   const head = ['version 1', 'nodes', ...nodes.map(([n, p], i) => `${i} "${n}" ${p}`), 'end'];
   const L = [...head, 'skeleton', 'time 0', ...frameLines((sk, b) => localMat(sk.bind_t[b], sk.bind_q[b])), 'end', 'triangles'];
   meshes.forEach((x, gi) => {
@@ -1610,10 +1709,10 @@ async function smd(scene, png) {
   });
   L.push('end');
   const out = [[scene.name + '.smd', enc.encode(L.join('\n') + '\n')]];
-  const sk0 = meshes.find(x => x.skin);
-  if (sk0) sk0.skin.clips.forEach((clip, ci) => {
-    const a_ = [...head, 'skeleton'];
-    for (let f = 0; f < clip.t.length; f++) { a_.push('time ' + f); a_.push(...frameLines((sk, b) => localMat(sk.clips[ci].t[f][b], sk.clips[ci].q[f][b]))); }
+  const rigs = meshes.filter(x => x.skin), sk0 = rigs.length ? rigs.reduce((a, b) => b.skin.clips.length > a.skin.clips.length ? b : a) : null;
+  if (sk0) sk0.skin.clips.forEach(clip => {
+    const a_ = [...head, 'skeleton'], match = new Map(rigs.map(x => [x.skin, matchClip(x, clip.name)]));
+    for (let f = 0; f < clip.t.length; f++) { a_.push('time ' + f); a_.push(...frameLines((sk, b) => clipLocal(sk, match.get(sk), f, b))); }
     a_.push('end'); out.push([`${scene.name}_${clip.name}.smd`, enc.encode(a_.join('\n') + '\n')]);
   });
   const tex = (await texFiles(scene, mats, png)).map(([n, d]) => [n.replace('textures/', ''), d]);
@@ -1693,7 +1792,7 @@ async function fbx(scene, png) {
       layer('LayerElementMaterial', '', 'ByPolygon', 'IndexToDirect', 'Materials', { t: 'i', a: pmat }),
       N('Layer', [0], [N('Version', [100]), ...['LayerElementNormal', 'LayerElementColor', 'LayerElementUV', 'LayerElementMaterial'].map(t => N('LayerElement', [], [N('Type', [t]), N('TypedIndex', [0])]))])]));
     objs.push(N('Model', [mid, x.name + SEP + 'Model', 'Mesh'], [N('Version', [232]), N('Properties70', [], [P70('Lcl Scaling', 'Lcl Scaling', '', 'A', F(1), F(1), F(1))]),
-      N('Shading', [true]), N('Culling', ['CullingOff'])]));
+      N('Shading', [true]), N('Culling', [scene.cull !== false ? 'CullingOnCW' : 'CullingOff'])]));
     conns.push(N('C', ['OO', mid, 0n]), N('C', ['OO', gid, mid]));
     for (const g of x.groups) conns.push(N('C', ['OO', matIds.get(g.name), mid]));
     counts.Model++; counts.Geometry++;
@@ -1701,9 +1800,10 @@ async function fbx(scene, png) {
   }
   Object.assign(counts, { NodeAttribute: 0, Deformer: 0, Pose: 0, AnimationStack: 0, AnimationLayer: 0, AnimationCurveNode: 0, AnimationCurve: 0 });
   const stacks = new Map(), m16 = M => [0, 1, 2, 3].flatMap(c => [0, 1, 2, 3].map(r => M[r * 4 + c]));
+  const rigBones = new Map();
   for (const [x, gid, mid] of skinned) {
-    const sk = x.skin, nb = sk.names.length, boneIds = [];
-    for (let b = 0; b < nb; b++) {
+    const sk = x.skin, nb = sk.names.length, shared = rigBones.has(sk.rig), boneIds = shared ? rigBones.get(sk.rig) : [];
+    for (let b = 0; b < (shared ? 0 : nb); b++) {
       const aid = id(), bid = id(); boneIds.push(bid);
       objs.push(N('NodeAttribute', [aid, sk.names[b] + SEP + 'NodeAttribute', 'LimbNode'], [N('Properties70', [], [P70('Size', 'double', 'Number', '', F(10))]), N('TypeFlags', ['Skeleton'])]));
       objs.push(N('Model', [bid, sk.names[b] + SEP + 'Model', 'LimbNode'], [N('Version', [232]), N('Properties70', [], [
@@ -1711,7 +1811,7 @@ async function fbx(scene, png) {
         P70('Lcl Scaling', 'Lcl Scaling', '', 'A', F(1), F(1), F(1))]), N('Shading', [true]), N('Culling', ['CullingOff'])]));
       conns.push(N('C', ['OO', aid, bid])); counts.NodeAttribute++; counts.Model++;
     }
-    sk.parents.forEach((p, b) => conns.push(N('C', ['OO', boneIds[b], p >= 0 ? boneIds[p] : 0n])));
+    if (!shared) { sk.parents.forEach((p, b) => conns.push(N('C', ['OO', boneIds[b], p >= 0 ? boneIds[p] : 0n]))); rigBones.set(sk.rig, boneIds); }
     const skid = id(); objs.push(N('Deformer', [skid, x.name + SEP + 'Deformer', 'Skin'], [N('Version', [101]), N('Link_DeformAcuracy', [F(50)])]));
     conns.push(N('C', ['OO', skid, gid])); counts.Deformer++;
     const per = sk.names.map(() => [[], []]);
@@ -1728,7 +1828,7 @@ async function fbx(scene, png) {
       N('PoseNode', [], [N('Node', [mid]), N('Matrix', [{ t: 'd', a: ident }])]),
       ...boneIds.map((bid, b) => N('PoseNode', [], [N('Node', [bid]), N('Matrix', [{ t: 'd', a: m16(sk.bind_world[b]) }])]))]));
     counts.Pose++;
-    for (const clip of sk.clips) {
+    for (const clip of shared ? [] : sk.clips) {
       const nf = clip.t.length;
       if (!stacks.has(clip.name)) {
         const stid = id(), lid = id(), stop = BigInt(Math.round((nf - 1) * Number(KT) / FPS));
@@ -1859,7 +1959,7 @@ async function readFiles(list) {
     try {
       const e = { name: f.name, bytes, kind };
       if (kind === 'level') e.parsed = K.parseLevel(bytes);
-      if (kind === 'fmdx') e.parsed = K.NJ.parse(bytes);
+      if (kind === 'fmdx') e.parsed = K.NJ.parseMany([{ name: f.name, bytes }]);
       if (kind === 'tin') e.parsed = K.parseTin(bytes);
       if (kind === 'gfx') { const L = K.loadBytes(bytes); e.size = L.data.length; e.le = L.le; }
       S.files = S.files.filter(x => x.name !== f.name); S.files.push(e);
@@ -1871,13 +1971,21 @@ function pairUp() {
   const levels = S.files.filter(f => f.kind === 'level' || f.kind === 'fmdx'), tins = S.files.filter(f => f.kind === 'tin'), gfxs = S.files.filter(f => f.kind === 'gfx');
   const base = n => n.replace(/\.[^.]+$/, '').toLowerCase();
   S.levels = levels.map(lv => {
-    if (lv.kind === 'fmdx') return { level: lv, tin: null, gfx: null, fmdx: true };
+    if (lv.kind === 'fmdx') return { level: lv, tin: null, gfx: null, fmdx: true };   // one entry per pack; a combined one is added below
     const plat = lv.parsed.platform, b = base(lv.name);
     const tin = tins.find(t => t.parsed.platform === plat && base(t.name).replace(/tin$/, '') === b) || tins.find(t => t.parsed.platform === plat);
     let gfx = null;
     if (tin) { const need = Math.max(0, ...tin.parsed.textures.map(t => t.offset + t.size)); gfx = gfxs.find(g => g.size === need && g.le === tin.parsed.le); }
     return { level: lv, tin, gfx };
   });
+  const packs = levels.filter(f => f.kind === 'fmdx');
+  const bodies = packs.filter(f => f.parsed.meshes.some(m => /body/i.test(m.name)));
+  if (packs.length > 1 && packs.length <= 4 && bodies.length <= 1) {   // body + hair (+ ...) opened together: one character with one rig
+    try {
+      const parsed = K.NJ.parseMany(packs.map(f => ({ name: f.name, bytes: f.bytes })));
+      S.levels.push({ level: { name: packs.map(f => f.name.replace(/\.bin$/i, '')).join('_'), label: packs.map(f => f.name.replace(/\.bin$/i, '')).join(' + '), kind: 'fmdx', parsed }, tin: null, gfx: null, fmdx: true, combined: true });
+    } catch (err) { msg('Could not combine the packs: ' + err.message); }
+  }
   if (!S.levels.length && tins.length) {   // textures only
     const tin = tins[0], need = Math.max(0, ...tin.parsed.textures.map(t => t.offset + t.size));
     S.levels = [{ level: null, tin, gfx: gfxs.find(g => g.size === need) }];
@@ -1893,8 +2001,10 @@ function activate(i) {
     name: (L.level ? L.level.name : L.tin.name).replace(/\./g, '_'),
     meshes: L.level ? L.level.parsed.meshes : [],
     textures: L.fmdx ? L.level.parsed.textures : gfx ? gfx.textures : [],
+    materialSingle: L.fmdx ? (m => { const x = L.level.parsed.materials[m]; return !!(x && x.singleSided); }) : null,
     materialTexture: L.fmdx ? (m => { const x = L.level.parsed.materials[m]; return x && x.texture >= 0 ? x.texture : null; })
-      : (m => tin && m < tin.materials.length && gfx && tin.materials[m].texture < gfx.textures.length ? tin.materials[m].texture : null)
+      : (m => { if (tin && tin.anims.length && m < tin.anims.length) m = tin.anims[m].index;   // mesh ids index the animation table
+          return tin && m < tin.materials.length && gfx && tin.materials[m].texture < gfx.textures.length ? tin.materials[m].texture : null; })
   };
   buildTextures(); buildScene(); renderFiles(); renderObjects(); renderMaterials(); renderTextures(); inspectNone(); frameAll('char'); setupAnim();
   $('empty').hidden = !!L.level; $('save').disabled = false; $('exportBtn').disabled = !L.level; updUndo();
@@ -1908,10 +2018,10 @@ function renderFiles() {
   const L = S.cur;
   if (!L) { $('files').textContent = 'Nothing loaded yet.'; return; }
   const row = (lab, f) => `<div>${lab}: ${f ? `<b>${esc(f.name)}</b>` : '<i>missing</i>'}</div>`;
-  $('files').innerHTML = L.fmdx ? row('Character pack', L.level) + `<div>${L.level.parsed.entries.length} files: models, node names and textures inside</div>`
+  $('files').innerHTML = L.fmdx ? (L.combined ? `<div>Character packs combined: <b>${esc(L.level.label)}</b></div>` : row('Character pack', L.level)) + `<div>${L.level.parsed.entries.length} files: models, node names and textures inside</div>`
     : row('Level', L.level) + row('Texture directory', L.tin) + row('Texture bank', L.gfx);
   $('levelPick').innerHTML = S.levels.length > 1 ? `<label class="mat-row"><span>Level</span><select id="lvSel">${S.levels.map((l, i) =>
-    `<option value="${i}" ${l === L ? 'selected' : ''}>${esc(l.level ? l.level.name : l.tin.name)} (${K.PLATFORM[(l.level || l.tin).parsed.platform]})</option>`).join('')}</select></label>` : '';
+    `<option value="${i}" ${l === L ? 'selected' : ''}>${esc(l.level ? (l.level.label || l.level.name) : l.tin.name)} (${K.PLATFORM[(l.level || l.tin).parsed.platform]})</option>`).join('')}</select></label>` : '';
   const sel = $('lvSel'); if (sel) sel.onchange = () => activate(+sel.value);
 }
 
@@ -1926,10 +2036,16 @@ function makeTex(t) {
   tx.magFilter = THREE.LinearFilter; tx.minFilter = THREE.LinearMipmapLinearFilter; tx.generateMipmaps = true; tx.needsUpdate = true;
   return tx;
 }
+function softAlpha(t) {
+  if (t._soft === undefined) { let n = 0; for (let i = 3; i < t.rgba.length; i += 4) if (t.rgba[i] > 0 && t.rgba[i] < 240) n++; t._soft = n > t.rgba.length / 4 * 0.05; }
+  return t._soft;
+}
 function makeMaterial(mid) {
-  const ti = S.cur.scene.materialTexture(mid);
+  const sc = S.cur.scene, ti = sc.materialTexture(mid), tex = ti != null ? sc.textures[ti] : null, soft = !!tex && softAlpha(tex);
+  const single = sc.materialSingle ? sc.materialSingle(mid) : false;   // outline hulls: only the rim behind the face shows
   return new THREE.MeshBasicMaterial({ map: $('tTex').checked && ti != null ? texCache[ti] : null, color: ti == null ? 0x9fb7c4 : 0xffffff,
-    vertexColors: $('tCol').checked, wireframe: $('tWire').checked, side: THREE.DoubleSide, alphaTest: 0.25 });
+    vertexColors: $('tCol').checked, wireframe: $('tWire').checked, side: single || $('tCull').checked ? THREE.FrontSide : THREE.DoubleSide,
+    transparent: soft && $('tTex').checked, depthWrite: !soft, alphaTest: soft ? 0 : 0.25 });
 }
 
 // ------------------------------------------------------------ scene build
@@ -1957,7 +2073,7 @@ function buildScene() {
   for (const o of objs) { o.geometry.dispose(); [].concat(o.material).forEach(m => m.dispose()); root.remove(o); }
   objs = [];
   S.cur.scene.meshes.forEach((m, i) => {
-    if (m._seen === undefined) { m._seen = true; if (/_WIRE/i.test(m.name)) m.hidden = true; }   // devirtualise-effect copy (*_WIRE, *_WIREFRA, *_WIREFR)
+    if (m._seen === undefined) { m._seen = true; if (/_WIRE/i.test(m.name) || m.hiddenDefault) m.hidden = true; }   // devirtualise-effect copy (*_WIRE, *_WIREFRA, *_WIREFR)
     const { g, mats } = meshGeometry(m);
     const o = new THREE.Mesh(g, mats.map(makeMaterial)); o.userData = { i, mats }; o.visible = !m.hidden;
     root.add(o); objs.push(o);
@@ -2016,7 +2132,7 @@ function renderMaterials() {
     return;
   }
   if (!tin) { $('matList').textContent = 'Load a tin file to see materials.'; return; }
-  const used = new Set(S.cur.scene.meshes.flatMap(m => m.T.map(t => t[3])));
+  const used = new Set(S.cur.scene.meshes.flatMap(m => m.T.map(t => tin.anims.length && t[3] < tin.anims.length ? tin.anims[t[3]].index : t[3])));
   $('matList').innerHTML = tin.materials.map((m, i) => `<label class="mat-row"><span>mat${String(i).padStart(2, '0')}${used.has(i) ? '' : ' (unused)'}</span>
     <select data-m="${i}">${Array.from({ length: Math.max(n, m.texture + 1) }, (_, t) => `<option value="${t}" ${t === m.texture ? 'selected' : ''}>tex${String(t).padStart(2, '0')}</option>`).join('')}</select></label>`).join('');
 }
@@ -2298,7 +2414,7 @@ function tickAnim(now) {
 }
 
 // ------------------------------------------------------------ toggles
-$('tTex').onchange = $('tCol').onchange = $('tWire').onchange = () => S.cur && refreshMaterials();
+$('tTex').onchange = $('tCol').onchange = $('tWire').onchange = $('tCull').onchange = () => S.cur && refreshMaterials();
 $('tNrm').onchange = () => S.cur && refreshHelpers();
 $('tGrid').onchange = () => { grid.visible = $('tGrid').checked; };
 $('frameBtn').onclick = () => frameAll();
@@ -2342,7 +2458,7 @@ $('save').onclick = async () => {
   const L = S.cur; if (!L) return; msg('Encoding game files…'); await new Promise(r => setTimeout(r, 20));
   const out = [];
   try {
-    if (L.fmdx) out.push([L.level.name, K.NJ.write(L.level.parsed)]);
+    if (L.fmdx) out.push(...K.NJ.write(L.level.parsed));
     else if (L.level) out.push([L.level.name, K.writeLevel(L.level.parsed)]);
     if (L.tin) out.push([L.tin.name, K.writeTin(L.tin.parsed)]);
     if (L.gfx && L.gfx.parsed) out.push([L.gfx.name, K.writeGfx(L.gfx.parsed, L.tin.parsed)]);
@@ -2356,6 +2472,7 @@ menu.addEventListener('click', async e => {
   const b = e.target.closest('button[data-f]'); if (!b || !S.cur) return; menu.classList.remove('open');
   const f = b.dataset.f; msg('Exporting ' + f.toUpperCase() + '…');
   try {
+    S.cur.scene.cull = $('tCull').checked;          // exports follow the back-face culling toggle
     const files = await X.exportScene(S.cur.scene, f, pngOf);
     if (files.length === 1) await saveFile(files[0][0], files[0][1]);
     else await saveFile(`${S.cur.scene.name}_${f}.zip`, X.zip(files));

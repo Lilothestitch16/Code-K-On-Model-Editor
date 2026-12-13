@@ -189,23 +189,56 @@ class Mesh:
     def materials(self):
         return sorted(set(t[3] for t in self.tris))
 
+    CREASE_DEG = 60.0
+
     def compute_missing_normals(self):
-        """Vertex normals from geometry. Front faces are clockwise (GX convention) in this
-        right-handed Y-up space, so the face normal is -(b-a)x(c-a). The per-vertex bytes some
-        formats carry where a normal could be are not reliable normals and are not used."""
-        acc = [[0.0, 0.0, 0.0] for _ in self.positions]
+        """Vertex normals from geometry. Front faces are clockwise (GX convention) in this right-handed
+        Y-up space, so the face normal is -(b-a)x(c-a). The per-vertex bytes some formats carry where a
+        normal could be are not reliable normals and are not used.
+        The game splits vertices at texture/material seams, so normals are averaged over every face that
+        touches the same position (angle-weighted), leaving out faces more than CREASE_DEG away from the
+        vertex's own faces: seams shade smoothly and real creases stay sharp."""
+        P = self.positions; nv = len(P)
+        fn = []; corner_w = []
         for a, b, c, _ in self.tris:
-            pa, pb, pc = self.positions[a], self.positions[b], self.positions[c]
+            pa, pb, pc = P[a], P[b], P[c]
             u = [pb[i] - pa[i] for i in range(3)]; v = [pc[i] - pa[i] for i in range(3)]
-            n = (u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0])
-            for k in (a, b, c):
-                for i in range(3):
-                    acc[k][i] -= n[i]
+            n = (-(u[1] * v[2] - u[2] * v[1]), -(u[2] * v[0] - u[0] * v[2]), -(u[0] * v[1] - u[1] * v[0]))
+            l = math.sqrt(sum(x * x for x in n))
+            fn.append(tuple(x / l for x in n) if l > 1e-12 else None)
+            ws = []
+            for p0, p1, p2 in ((pa, pb, pc), (pb, pc, pa), (pc, pa, pb)):
+                e1 = [p1[i] - p0[i] for i in range(3)]; e2 = [p2[i] - p0[i] for i in range(3)]
+                l1 = math.sqrt(sum(x * x for x in e1)); l2 = math.sqrt(sum(x * x for x in e2))
+                ws.append(math.acos(max(-1.0, min(1.0, sum(x * y for x, y in zip(e1, e2)) / (l1 * l2)))) if l1 > 0 and l2 > 0 else 0.0)
+            corner_w.append(ws)
+        own = [[] for _ in range(nv)]                  # (face, weight) referencing the vertex itself
+        at = {}                                        # position -> [(face, weight)]
+        for f, (a, b, c, _) in enumerate(self.tris):
+            if fn[f] is None:
+                continue
+            for k, vi in enumerate((a, b, c)):
+                own[vi].append((f, corner_w[f][k]))
+                at.setdefault(tuple(P[vi]), []).append((f, corner_w[f][k]))
+        cos_c = math.cos(math.radians(self.CREASE_DEG))
         self.raw_normals = self.normals
         self.normals = []
-        for x in acc:
-            l = math.sqrt(sum(c * c for c in x)) or 1.0
-            self.normals.append(tuple(c / l for c in x))
+        for vi in range(nv):
+            base = [0.0, 0.0, 0.0]
+            for f, w in own[vi]:
+                for i in range(3):
+                    base[i] += fn[f][i] * w
+            l = math.sqrt(sum(x * x for x in base))
+            if l < 1e-12:
+                self.normals.append((0.0, 1.0, 0.0)); continue
+            base = [x / l for x in base]
+            acc = [0.0, 0.0, 0.0]
+            for f, w in at.get(tuple(P[vi]), ()):
+                if sum(fn[f][i] * base[i] for i in range(3)) >= cos_c:
+                    for i in range(3):
+                        acc[i] += fn[f][i] * w
+            l = math.sqrt(sum(x * x for x in acc)) or 1.0
+            self.normals.append(tuple(x / l for x in acc))
 
 
 def _strip_to_tris(indices, kick, mat, out, positions=None, ps2=True):
@@ -426,12 +459,13 @@ def gx_prims_to_tris(prims, mat, out, positions=None):
 
 
 def find_gx_blocks(data, start, end):
-    """Sub-blocks inside GCN chunks: 'LDWM' (MWDL world), 'LDYD' (DYDL dynamic), 'LDHS' (SHDL shadow/all).
+    """Sub-blocks inside GCN chunks: 'LDWM' (MWDL world), 'LDYD' (DYDL dynamic), 'LDHS' (SHDL shadow/all),
+    'LDTS' (STDL static objects, STAO chunk).
     Material id is the u32 right before the tag; the list starts 16 bytes after the tag."""
     out = []
     p = start
     while True:
-        cands = [(data.find(t, p, end), t) for t in (b'LDWM', b'LDYD', b'LDHS')]
+        cands = [(data.find(t, p, end), t) for t in (b'LDWM', b'LDYD', b'LDHS', b'LDTS')]
         cands = [c for c in cands if c[0] >= 0]
         if not cands:
             break
@@ -681,10 +715,48 @@ def parse_ligt(data, e, ch):
 
 
 def parse_cp2(data, e):
+    """Control-point file.  Header: u32 version (100), u32 record count, then 48-byte records:
+    +12 u32 type -- 4 = group (u16 x4 counts at +24, name at +32), 1 = point (u16 kind at +18, u32 id at +20,
+    f32 x3 position at +28, params at +40), 5 = link (u32 from/to ids at +32/+36, f32 x3 at +40).
+    Small files (character levels) hold a single named record.  Point positions are in an unresolved
+    space: they do not line up with the world mesh under any clean scale/axis mapping."""
     r = R(data, e)
-    return dict(version=r.u32(0), count=r.u32(4), name=cstr(data[0x28:0x48]),
-                ints=[r.u32(i) for i in range(0, 0x28, 4)],
-                params=[r.u32(i) for i in range(0x48, 0x5C, 4)], value=r.f32(0x5C), raw=data.hex())
+    out = dict(version=r.u32(0), count=r.u32(4))
+    if len(data) < 8 + 48 * 2:
+        out.update(name=cstr(data[0x28:0x48]), ints=[r.u32(i) for i in range(0, 0x28, 4)],
+                   params=[r.u32(i) for i in range(0x48, 0x5C, 4)], value=r.f32(0x5C), raw=data.hex())
+        return out
+    groups, points, links = [], [], []; p = 8; n = 0
+    while n < out['count'] and p + 48 <= len(data):
+        t = r.u32(p + 12)
+        if t == 4:
+            groups.append(dict(name=cstr(data[p + 32:p + 48]), counts=[r.u16(p + 24 + 2 * k) for k in range(4)]))
+        elif t == 1:
+            points.append(dict(kind=r.u16(p + 18), id=r.u32(p + 20), pos=[round(r.f32(p + 28 + 4 * k), 4) for k in range(3)],
+                               params=[r.u32(p + 40), r.u32(p + 44)], group=len(groups) - 1))
+        elif t == 5:
+            links.append(dict(src=r.u32(p + 32), dst=r.u32(p + 36), values=[round(r.f32(p + 40 + 4 * k), 4) for k in range(2)]))
+        elif t != 0:
+            break
+        p += 48; n += 1
+    out.update(groups=groups, points=points, links=links, tail_offset=p, tail_size=len(data) - p)
+    return out
+
+
+def parse_sona(data, e, ch):
+    """SONA holds one name per STAO static-object prototype (rocks, trees, wall panels, and in L1 the
+    monster spawners BLOCK, KANKRELA, ...)."""
+    import re as _re
+    blob = data[ch['data_offset']:ch['end']]
+    return [m.decode() for m in _re.findall(rb'[A-Z][A-Z0-9_]{2,}', blob)]
+
+
+def parse_cam(data):
+    """CAM.BIN: little-endian camera track.  Header u32 x2, then s32 16.16 fixed-point values;
+    returned as floats (layout of the key records is not fully known)."""
+    n = (len(data) - 8) // 4
+    vals = struct.unpack_from('<%di' % n, data, 8)
+    return dict(header=list(struct.unpack_from('<2I', data, 0)), values=[v / 65536.0 for v in vals])
 
 # --------------------------------------------------------------------------- TIN (texture directory)
 def parse_tin(data, e):
@@ -1035,7 +1107,16 @@ class Scene:
         self.lights = []; self.nodes = []; self.chunks = []; self.name = 'scene'
         self.notes = []
 
+    def material_index(self, mat):
+        """Mesh material ids index the tin's animation table; each entry names its first material
+        (type 1 = one material, other types = a sequence of `b` frames from there)."""
+        anims = getattr(self, 'tin', None) and self.tin.get('anims')
+        if anims and 0 <= mat < len(anims):
+            return anims[mat]['index']
+        return mat
+
     def material_texture(self, mat):
+        mat = self.material_index(mat)
         if 0 <= mat < len(self.materials):
             t = self.materials[mat]['texture']
             if 0 <= t < len(self.textures):
