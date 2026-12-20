@@ -19,6 +19,7 @@ namespace CodeK
         public int[] Colors;        // r,g,b,a 0..255
         public int[] Faces;         // a,b,c (0-based)
         public int[] FaceMats;      // material id per face
+        public int[] FaceSets = new int[0];   // triangle set (the game's draw batch: world group, display list, mesh set) per face
         public string Space = "world";
         // skinning (empty when the object has no skeleton)
         public int[] BoneParents = new int[0];       // -1 = root
@@ -53,7 +54,16 @@ namespace CodeK
         {
             return new Scene(level, tin, gfx, texDir, unitScale);
         }
-        public string Version() { return "1.0"; }
+        public Scene LoadPacks(string[] paths, string texDir, double unitScale)
+        {
+            return new Scene(paths, texDir, unitScale);
+        }
+        public bool IsPack(string path)
+        {
+            try { using (FileStream f = File.OpenRead(path)) { byte[] h = new byte[4]; return f.Read(h, 0, 4) == 4 && h[0] == 'F' && h[1] == 'M' && h[2] == 'D' && h[3] == 'X'; } }
+            catch { return false; }
+        }
+        public string Version() { return "1.1"; }
     }
 
     public class Clip
@@ -147,6 +157,16 @@ namespace CodeK
             int best = 0; for (int i = 1; i < 4; i++) if (N[i, i] > N[best, best]) best = i;
             return Quat(V[1, best], V[2, best], V[3, best], V[0, best]);
         }
+    }
+
+    static class TriSets
+    {
+        // tag the triangles added since `from` with a triangle-set id (5th element)
+        public static void Tag(List<int[]> T, int from, int set)
+        {
+            for (int i = from; i < T.Count; i++) { int[] t = T[i]; T[i] = new int[] { t[0], t[1], t[2], t[3], set }; }
+        }
+        public static int Of(int[] t) { return t.Length > 4 ? t[4] : 0; }
     }
 
     class Gm   // game-space mesh builder
@@ -327,12 +347,14 @@ namespace CodeK
             List<int> subTex = new List<int>();
             if (nsub > 0) { int n2 = f.U(psub + 12), p2 = f.U(psub + 16); for (int k = 0; k < n2; k++) subTex.Add(f.U(p2 + 4 * k)); }
             for (int i = 0; i < nmat; i++) { int t = f.U(f.U(pmat + 8 * i + 4) + 0xBC); m.MatTex.Add(t < subTex.Count ? subTex[t] : t); }
+            int setNo = 0;
             for (int s = 0; s < nsub; s++)
             {
                 int so = psub + 20 * s, ns = f.U(so + 4), ps = f.U(so + 8);
                 for (int k = 0; k < ns; k++)
                 {
                     int q = ps + 0x24 * k, node = f.U(q + 16), mat = f.U(q + 24), vli = f.U(q + 28);
+                    int setT0 = m.T.Count;
                     int vp = f.U(pvl + 8 * vli + 4), vt = f.U(vp + 4), stride = f.D[f.Base + vp + 13], nstrip = f.D[f.Base + vp + 14];
                     int pstr = f.U(vp + 16), pdat = f.U(vp + 20), ppal = f.U(vp + 24), npal = f.U(vp + 28), nv = f.U(vp + 32);
                     int tc = vt & 3, col = (vt >> 2) & 7, nrm = (vt >> 5) & 3, pos = (vt >> 7) & 3, wt = (vt >> 9) & 3, wc = ((vt >> 14) & 7) + 1;
@@ -384,6 +406,7 @@ namespace CodeK
                         }
                         o2 += cnt;
                     }
+                    TriSets.Tag(m.T, setT0, setNo++);
                 }
             }
             return m;
@@ -417,7 +440,7 @@ namespace CodeK
             used.Sort(); for (int n = 0; n < used.Count; n++) idx[used[n]] = n;
             foreach (int u in used) { o.P.Add(m.P[u]); o.UV.Add(m.UV[u]); o.W.Add(m.W[u]); }
             o.TriGroup = new List<string>();
-            for (int i = 0; i < m.T.Count; i++) if (keep[i]) { int[] t = m.T[i]; o.T.Add(new int[] { idx[t[0]], idx[t[1]], idx[t[2]], t[3] }); o.TriGroup.Add(m.TriGroup[i]); }
+            for (int i = 0; i < m.T.Count; i++) if (keep[i]) { int[] t = m.T[i]; o.T.Add(new int[] { idx[t[0]], idx[t[1]], idx[t[2]], t[3], TriSets.Of(t) }); o.TriGroup.Add(m.TriGroup[i]); }
             return o;
         }
         static List<NModel> SplitExpressions(List<NModel> models, List<int> matTex, List<bool> matSingle)
@@ -528,7 +551,8 @@ namespace CodeK
                     int bv = body.P.Count;
                     List<string> groups = new List<string>(TriGroups(body)); groups.AddRange(TriGroups(part));
                     body.P.AddRange(part.P); body.UV.AddRange(part.UV);
-                    foreach (int[] t in part.T) body.T.Add(new int[] { t[0] + bv, t[1] + bv, t[2] + bv, t[3] });
+                    int bset = 0; foreach (int[] t in body.T) bset = Math.Max(bset, TriSets.Of(t) + 1);
+                    foreach (int[] t in part.T) body.T.Add(new int[] { t[0] + bv, t[1] + bv, t[2] + bv, t[3], TriSets.Of(t) + bset });
                     body.TriGroup = groups;
                     if (!body.Name.ToLower().Contains("body") && (body.Name + " " + part.Name).ToLower().Contains("_face"))
                     { string[] sp = body.Name.Split('_'); body.Name = (sp.Length >= 2 ? sp[0] + "_" + sp[1] : body.Name) + "_head"; }
@@ -560,7 +584,8 @@ namespace CodeK
                     r.UVs[i * 2] = (float)m.UV[i][0]; r.UVs[i * 2 + 1] = (float)(1.0 - m.UV[i][1]);
                     for (int k = 0; k < 4; k++) r.Colors[i * 4 + k] = 255;
                 }
-                r.Faces = new int[m.T.Count * 3]; r.FaceMats = new int[m.T.Count];
+                r.Faces = new int[m.T.Count * 3]; r.FaceMats = new int[m.T.Count]; r.FaceSets = new int[m.T.Count];
+                for (int fi = 0; fi < m.T.Count; fi++) r.FaceSets[fi] = TriSets.Of(m.T[fi]);
                 for (int i = 0; i < m.T.Count; i++) { r.Faces[i * 3] = m.T[i][0]; r.Faces[i * 3 + 1] = m.T[i][2]; r.Faces[i * 3 + 2] = m.T[i][1]; r.FaceMats[i] = m.T[i][3]; }
                 int nb = m.Parents.Count;
                 r.BoneParents = m.Parents.ToArray(); r.BoneNames = new string[nb]; r.BoneBind = new float[nb * 12];
@@ -578,6 +603,16 @@ namespace CodeK
         }
 
         // ------------------------------------------------------------- construction
+        // K-On! character packs (Sega Ninja FMDX .bin): any number of packs, combined into one rig
+        // when they share bones (body + hair, std + hair)
+        public Scene(string[] packPaths, string texDir, double unitScale)
+        {
+            List<byte[]> packs = new List<byte[]>();
+            foreach (string p in packPaths)
+                if (!string.IsNullOrEmpty(p) && File.Exists(p)) { byte[] x = File.ReadAllBytes(p); if (IsFmdx(x)) packs.Add(x); }
+            if (packs.Count == 0) throw new Exception("No K-On! (FMDX) packs among the given files");
+            LoadFmdx(packs, texDir, unitScale);
+        }
         public Scene(string levelPath, string tinPath, string gfxPath, string texDir, double unitScale)
         {
             List<Gm> meshes = new List<Gm>();
@@ -699,7 +734,8 @@ namespace CodeK
                 r.UVs[i * 2] = (float)m.UV[i][0]; r.UVs[i * 2 + 1] = (float)(-m.UV[i][1]);   // texture row = 1 + v
                 for (int k = 0; k < 4; k++) r.Colors[i * 4 + k] = m.C[i][k];
             }
-            r.Faces = new int[m.T.Count * 3]; r.FaceMats = new int[m.T.Count];
+            r.Faces = new int[m.T.Count * 3]; r.FaceMats = new int[m.T.Count]; r.FaceSets = new int[m.T.Count];
+                for (int fi = 0; fi < m.T.Count; fi++) r.FaceSets[fi] = TriSets.Of(m.T[fi]);
             for (int i = 0; i < m.T.Count; i++)
             {
                 // game fronts are clockwise -> counter-clockwise for Max
@@ -1048,22 +1084,27 @@ namespace CodeK
             {
                 m.Source = "generic";
                 for (int i = 0; i < nverts; i++) m.Add(vp[i], vuv[i], vc[i], null);
-                foreach (int[] g in groups)
+                for (int gi = 0; gi < groups.Count; gi++)
+                {
+                    int[] g = groups[gi]; int gt0 = m.T.Count;
                     for (int k = g[1]; k < g[1] + g[2]; k++)
                     {
                         int[] f = faces[k]; int vb = g[0];
                         if (f[3] != 0xFFFF && f[0] + vb < nverts && f[1] + vb < nverts && f[2] + vb < nverts)   // 0xFFFF = collision only
                             m.T.Add(new int[] { f[0] + vb, f[1] + vb, f[2] + vb, f[3] });
                     }
+                    TriSets.Tag(m.T, gt0, gi);
+                }
                 if (Platform == 4 && groups.Count == 1)
                 {
                     List<int[]> tris = new List<int[]>();
-                    foreach (GxBlock b in GxBlocks(groupStart, end)) if (b.Tag == "MWDL") GxToTris(b, nverts, tris, m.P);
+                    int bi = 0;
+                    foreach (GxBlock b in GxBlocks(groupStart, end)) if (b.Tag == "MWDL") { int t0 = tris.Count; GxToTris(b, nverts, tris, m.P); TriSets.Tag(tris, t0, bi++); }
                     if (tris.Count > 0) { m.T = tris; m.Source = "gx-dl"; }
                 }
             }
-            else if (Platform == 3) { m.Source = "vif"; foreach (VifBatch b in VifBatches(groupStart, end)) VifToMesh(b, m); }
-            else if (Platform == 6) { m.Source = "ge"; foreach (GeBlock b in GeBlocks(groupStart, end)) GeToMesh(b, m); }
+            else if (Platform == 3) { m.Source = "vif"; int bi = 0; foreach (VifBatch b in VifBatches(groupStart, end)) { int t0 = m.T.Count; VifToMesh(b, m); TriSets.Tag(m.T, t0, bi++); } }
+            else if (Platform == 6) { m.Source = "ge"; int bi = 0; foreach (GeBlock b in GeBlocks(groupStart, end)) { int t0 = m.T.Count; GeToMesh(b, m); TriSets.Tag(m.T, t0, bi++); } }
             return m;
         }
 
@@ -1493,8 +1534,9 @@ namespace CodeK
                     {
                         if (per[i].Count == 0) continue;
                         List<int[]> tris = new List<int[]>(); HashSet<int> covered = new HashSet<int>();
-                        foreach (GxBlock b in per[i]) { GxToTris(b, res[i].P.Count, tris, res[i].P); covered.Add(b.Material); }
-                        foreach (int[] t in res[i].Generic) if (!covered.Contains(t[3])) tris.Add(t);
+                        int bi = 0;
+                        foreach (GxBlock b in per[i]) { int t0 = tris.Count; GxToTris(b, res[i].P.Count, tris, res[i].P); TriSets.Tag(tris, t0, bi++); covered.Add(b.Material); }
+                        { int t0 = tris.Count; foreach (int[] t in res[i].Generic) if (!covered.Contains(t[3])) tris.Add(t); TriSets.Tag(tris, t0, bi); }
                         if (tris.Count > 0) { res[i].T = tris; res[i].Source = "gx-dl"; }
                     }
                 }
@@ -1518,7 +1560,7 @@ namespace CodeK
                 for (int i = 0; i < recs.Count; i++)
                 {
                     Gm m = new Gm(); m.Name = names[i]; m.Kind = "dynamic"; m.Scale = DynScale; m.Source = "vif";
-                    foreach (VifBatch b in groups[i]) VifToMesh(b, m);
+                    int bi = 0; foreach (VifBatch b in groups[i]) { int t0 = m.T.Count; VifToMesh(b, m); TriSets.Tag(m.T, t0, bi++); }
                     res.Add(m);
                 }
             }
