@@ -2466,7 +2466,7 @@ fn CodeK_MakeMaterial sc levelName doCull:true = (
     local single = sc.MaterialSingle
     local texs = sc.Textures
     local n = amax #(1, mt.count)
-    local mm = Multimaterial numsubs:n name:("CodeK_" + levelName)
+    local mm = Multimaterial numsubs:n name:levelName
     for i = 1 to n do (
         local sm = StandardMaterial name:(levelName + "_mat" + (formattedPrint (i - 1) format:"02d"))
         -- back-face culling: the games draw only front faces; outline hulls are always single-sided
@@ -2783,7 +2783,17 @@ fn CodeK_Import levelPath tinPath gfxPath unitScale doWorld doDyn doTex doColors
     local sc = if packs == undefined then (fac.Load levelPath tinPath gfxPath texDir unitScale) else if parts != undefined then (fac.LoadPackParts packs parts texDir unitScale) else (fac.LoadPacks packs texDir unitScale)
     local mat = CodeK_MakeMaterial sc levelName doCull:doCull
     CodeK_SharedMaterial = sharedMat
-    local root = Dummy name:("CodeK_" + levelName + "_" + (getFilenameType levelPath)) boxsize:[10,10,10]
+    -- the level's root is a bone too (L100_GCN), styled like the rig bones; models and rigs hang under it
+    local root = BoneSys.createBone [0, 0, 0] [0.06 * unitScale, 0, 0] [0, 0, 1]
+    root.name = levelName + (if packs == undefined then ("_" + (toUpper (substring (getFilenameType levelPath) 2 -1))) else "")
+    root.boneEnable = false
+    root.sidefins = false; root.frontfin = false; root.backfin = false
+    if wireBones then (
+        root.length = 0.06 * unitScale * 0.3; root.width = root.length * 0.5; root.height = root.length * 0.5
+        root.wirecolor = color 255 255 0; root.showLinks = true
+    ) else (
+        root.width = 0.06 * unitScale * 0.35; root.height = root.width; root.wirecolor = color 122 82 209
+    )
     CodeK_LastRoot = root
     setUserProp root "codek_platform" sc.Platform
     setUserProp root "codek_chunks" sc.Log
@@ -2944,7 +2954,7 @@ fn CodeK_ImportCamData camPath dataPath unitScale = (
     local fac = CodeK_Init()
     if fac == undefined do return #()
     local made = #()
-    local root = Dummy name:"CodeK_CAM_DATA (own coordinate space)" boxsize:([1,1,1] * 0.5 * unitScale)
+    local root = Dummy name:"CAM_DATA (own coordinate space)" boxsize:([1,1,1] * 0.5 * unitScale)
     append made root
     fn toMax p unitScale = [p[1], -p[3], p[2]] * unitScale
     if camPath != "" and doesFileExist camPath do (
@@ -3039,7 +3049,7 @@ rollout CodeK_ImporterRollout "Code K-On! Importer" width:330 (
         checkbox chkEngd "ENGD ambient colour" checked:false tooltip:"Sets the scene's ambient colour to the level's ENGD colour"
         checkbox chkTex "Decode textures" checked:true across:2
         checkbox chkCol "Vertex colours" checked:true
-        checkbox chkNrm "Explicit game normals" checked:false tooltip:"Locks the game's normals with Edit_Normals. Off (recommended for animated characters): seams are welded and 3ds Max smooths the mesh, which follows Skin deformation" across:2
+        checkbox chkNrm "Explicit game normals" checked:true tooltip:"On (default): locks the game's normals with Edit_Normals. Off: seams are welded and 3ds Max smooths the mesh itself, which follows Skin deformation more closely on animated characters" across:2
         checkbox chkSkin "Bones + Skin" checked:true across:2
         checkbox chkWireBones "Yellow wire bones" checked:true tooltip:"Small yellow Bone objects with 3ds Max link display on, so the skeleton draws as yellow wire shapes from joint to joint; off = standard purple Bone objects. Skin binds to the bones directly either way."
         checkbox chkCull "Backface culling" checked:true tooltip:"Draw only front faces, as the games do (materials single-sided, viewport culling on)"
