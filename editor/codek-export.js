@@ -1,4 +1,4 @@
-// Code K-On! exporters: glTF / GLB / FBX (binary 7.4) / DAE / SMD / OBJ / BRRES (MDL0 v9) + ZIP packer.
+// Code K-On! exporters: glTF / GLB / FBX (binary 7.4) / DAE / SMD / OBJ / BRRES (MDL0 v9) / PMX 2.0 + ZIP packer.
 // pngEncode(rgba, w, h) -> Promise<Uint8Array> is supplied by the host (canvas in browsers).
 (function (G) {
 'use strict';
@@ -971,6 +971,147 @@ async function brres(scene) {
   return [[scene.name + '.brres', out.bytes()]];
 }
 
+
+// ------------------------------------------------------------------ PMX 2.0 (MikuMikuDance / MikuMikuMoving / PMXEditor)
+// Left-handed Y-up: z is negated (characters then face -Z, MMD's usual facing) and triangles are written in
+// the order PMX readers expect after that mirror (as mmd_tools reads them). 1 MMD unit = 8 cm (12.5 per metre).
+// Bones: a "Root" bone (全ての親) at the origin, then every rig; one material per model x game material; the
+// game's vertex colours go in additional UV 1 (PMX has no colour channel). Texts are UTF-16LE.
+class LEW {
+  constructor() { this.b = new Uint8Array(1 << 16); this.n = 0; }
+  room(k) { if (this.n + k > this.b.length) { let L = this.b.length; while (this.n + k > L) L *= 2; const nb = new Uint8Array(L); nb.set(this.b.subarray(0, this.n)); this.b = nb; } }
+  get dv() { return new DataView(this.b.buffer, 0, this.b.length); }
+  u8(v) { this.room(1); this.b[this.n++] = v & 255; }
+  i8(v) { this.u8(v); }
+  u16(v) { this.room(2); this.dv.setUint16(this.n, v, true); this.n += 2; }
+  i16(v) { this.room(2); this.dv.setInt16(this.n, v, true); this.n += 2; }
+  i32(v) { this.room(4); this.dv.setInt32(this.n, v, true); this.n += 4; }
+  f32(v) { this.room(4); this.dv.setFloat32(this.n, v, true); this.n += 4; }
+  text(s) { s = String(s); this.i32(s.length * 2); this.room(s.length * 2); for (let i = 0; i < s.length; i++) this.u16(s.charCodeAt(i)); }
+  bytes() { return this.b.slice(0, this.n); }
+}
+const PMX_SCALE = 12.5;
+async function pmx(scene, png) {
+  // K-On! alternate faces (smile / failure / blush) are exported too, transparent, and switched by material morphs
+  const alts = scene.meshes.filter(m => m.expression && m.expression !== 'neutral' && m.T && m.T.length);
+  const wasHidden = alts.map(m => m.hidden); alts.forEach(m => { m.hidden = false; });
+  let built;
+  try { built = build(scene); } finally { alts.forEach((m, i) => { m.hidden = wasHidden[i]; }); }
+  const { meshes, mats } = built, S = PMX_SCALE;
+  const src = scene.meshes.filter(m => m.T && m.T.length && (!m.hidden || alts.includes(m)));
+  const exprOf = x => { const m = src[meshes.indexOf(x)]; return m && m.expression ? m.expression : null; };
+  const P = p => [p[0] * S, p[1] * S, -p[2] * S];
+  // ---- bones
+  const bones = [{ name: '全ての親', en: 'Root', pos: [0, 0, 0], parent: -1, root: true }];
+  const rigBase = new Map(), rigBones = [];
+  for (const x of meshes) if (x.skin && !rigBase.has(x.skin.rig)) {
+    const sk = x.skin, base = bones.length; rigBase.set(sk.rig, base);
+    const own = [];
+    sk.names.forEach((nm, b) => {
+      const W = sk.bind_world[b];
+      bones.push({ name: nm, short: nm.startsWith(x.name + '_') ? nm.slice(x.name.length + 1) : nm, pos: P([W[3], W[7], W[11]]), parent: sk.parents[b] < 0 ? 0 : base + sk.parents[b], top: sk.parents[b] < 0 });
+      own.push(base + b);
+    });
+    rigBones.push({ name: x.name, list: own });
+  }
+  // names without the model prefix when they stay unique across the model
+  const shorts = bones.slice(1).map(b => b.short);
+  if (new Set(shorts).size === shorts.length) bones.slice(1).forEach(b => { b.name = b.short; });
+  bones.slice(1).forEach(b => { b.en = b.name; });
+  // ---- textures, materials
+  const texList = usedTextures(scene, mats), texIdx = new Map(texList.map((ti, i) => [ti, i]));
+  const matBy = new Map(mats.map(m => [m.name, m]));
+  // ---- vertices / faces / materials, one PMX material per model x game material
+  const V = [], F = [], M = [];
+  for (const x of meshes) {
+    const v0 = V.length, base = x.skin ? rigBase.get(x.skin.rig) : 0;
+    x.P.forEach((p, i) => {
+      let inf = [[0, 1]];
+      if (x.skin) {
+        inf = []; x.skin.joints[i].forEach((j, q) => { const w = x.skin.weights[i][q]; if (w > 1e-5) inf.push([base + j, w]); });
+        if (!inf.length) inf = [[base, 1]];
+        const t = inf.reduce((a, c) => a + c[1], 0); inf.forEach(c => { c[1] /= t; }); inf.sort((a, b) => b[1] - a[1]);
+      }
+      const c = x.C[i] || [255, 255, 255, 255];
+      V.push({ p: P(p), n: [x.N[i][0], x.N[i][1], -x.N[i][2]], uv: x.UV[i], c: [c[0] / 255, c[1] / 255, c[2] / 255, (c[3] === undefined ? 255 : c[3]) / 255], inf });
+    });
+    for (const g of x.groups) {
+      const f0 = F.length;
+      for (let k = 0; k < g.idx.length; k += 3) F.push(v0 + g.idx[k], v0 + g.idx[k + 2], v0 + g.idx[k + 1]);
+      const mt = matBy.get(g.name);
+      M.push({ name: x.name + '_' + g.name, tex: mt.texture != null ? texIdx.get(mt.texture) : -1, both: !(scene.cull !== false || mt.single), count: F.length - f0, expr: exprOf(x) });
+    }
+  }
+  const isz = (n, signed) => (signed ? (n <= 127 ? 1 : n <= 32767 ? 2 : 4) : (n <= 255 ? 1 : n <= 65535 ? 2 : 4));
+  const vS = isz(V.length, false), tS = isz(texList.length, true), mS = isz(M.length, true), bS = isz(bones.length, true);
+  const w = new LEW();
+  const idx = (sz, v) => (sz === 1 ? w.i8(v) : sz === 2 ? w.i16(v) : w.i32(v));
+  const vidx = v => (vS === 1 ? w.u8(v) : vS === 2 ? w.u16(v) : w.i32(v));
+  w.u8(0x50); w.u8(0x4D); w.u8(0x58); w.u8(0x20); w.f32(2.0);
+  w.u8(8); [0, 1, vS, tS, mS, bS, 1, 1].forEach(v => w.u8(v));          // morph index size 1 (at most 3 morphs)          // UTF-16LE, 1 additional UV (vertex colour)
+  w.text(scene.name); w.text(scene.name);
+  const note = 'Code K-On! Model Editor export of ' + scene.name + '. Vertex colours are in additional UV 1.';
+  w.text(note); w.text(note);
+  w.i32(V.length);
+  for (const v of V) {
+    v.p.forEach(c => w.f32(c)); v.n.forEach(c => w.f32(c)); w.f32(v.uv[0]); w.f32(v.uv[1]); v.c.forEach(c => w.f32(c));
+    const inf = v.inf;
+    if (inf.length === 1) { w.u8(0); idx(bS, inf[0][0]); }
+    else if (inf.length === 2) { w.u8(1); idx(bS, inf[0][0]); idx(bS, inf[1][0]); w.f32(inf[0][1]); }
+    else { w.u8(2); for (let k = 0; k < 4; k++) idx(bS, k < inf.length ? inf[k][0] : 0); for (let k = 0; k < 4; k++) w.f32(k < inf.length ? inf[k][1] : 0); }
+    w.f32(1);                                                            // edge scale
+  }
+  w.i32(F.length); F.forEach(vidx);
+  w.i32(texList.length); texList.forEach(ti => w.text(texFile(scene, ti)));
+  w.i32(M.length);
+  for (const m of M) {
+    w.text(m.name); w.text(m.name);
+    [1, 1, 1, m.expr && m.expr !== 'neutral' ? 0 : 1].forEach(v => w.f32(v));   // diffuse (alternate faces start transparent)
+    [0, 0, 0].forEach(v => w.f32(v)); w.f32(5);                           // specular, strength
+    [0.5, 0.5, 0.5].forEach(v => w.f32(v));                               // ambient
+    w.u8((m.both ? 1 : 0) | 2 | 4 | 8);                                   // double-sided, ground shadow, self shadow cast / receive
+    [0, 0, 0, 1].forEach(v => w.f32(v)); w.f32(1);                        // edge colour, size (edge off)
+    idx(tS, m.tex); idx(tS, -1); w.u8(0);                                 // texture, no sphere map
+    w.u8(1); w.u8(0);                                                     // shared toon01
+    w.text(''); w.i32(m.count);
+  }
+  w.i32(bones.length);
+  bones.forEach((b, i) => {
+    const kids = bones.map((c, k) => (c.parent === i ? k : -1)).filter(k => k >= 0);
+    const flags = (kids.length ? 1 : 0) | 2 | ((b.root || b.top) ? 4 : 0) | 8 | 16;
+    w.text(b.name); w.text(b.en); b.pos.forEach(v => w.f32(v)); idx(bS, b.parent); w.i32(0); w.u16(flags);
+    if (kids.length) idx(bS, kids[0]);
+    else { const pp = b.parent >= 0 ? bones[b.parent].pos : [b.pos[0], b.pos[1] - 1, b.pos[2]]; [0, 1, 2].forEach(k => w.f32((b.pos[k] - pp[k]) * 0.25)); }
+  });
+  // material morphs for K-On! faces: smile / failure show their face and hide the neutral one; blush adds its overlay
+  const morphs = [];
+  for (const [lab, jp] of [['smile', '笑い'], ['failure', '困る'], ['blush', '照れ']]) {
+    const on = M.map((m, i) => (m.expr === lab ? i : -1)).filter(i => i >= 0);
+    if (!on.length) continue;
+    const off = lab === 'blush' ? [] : M.map((m, i) => (m.expr === 'neutral' ? i : -1)).filter(i => i >= 0);
+    morphs.push({ jp, en: lab, on, off });
+  }
+  w.i32(morphs.length);
+  const matOffset = (mi, op, d) => {
+    idx(mS, mi); w.u8(op);
+    d.forEach(v => w.f32(v));                                              // diffuse
+    const rest = op === 0 ? [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1] : new Array(24).fill(0);
+    rest.forEach(v => w.f32(v));                                           // specular 3, strength, ambient 3, edge 4, edge size, tex / sphere / toon tints 12
+  };
+  for (const mo of morphs) {
+    w.text(mo.jp); w.text(mo.en); w.u8(4); w.u8(8); w.i32(mo.on.length + mo.off.length);
+    mo.on.forEach(mi => matOffset(mi, 1, [0, 0, 0, 1]));                  // add alpha 1
+    mo.off.forEach(mi => matOffset(mi, 0, [1, 1, 1, 0]));                 // multiply alpha by 0
+  }
+  // display frames: the two MMD requires (Root, Exp), then one per rig
+  w.i32(2 + rigBones.length);
+  w.text('Root'); w.text('Root'); w.u8(1); w.i32(1); w.u8(0); idx(bS, 0);
+  w.text('表情'); w.text('Exp'); w.u8(1); w.i32(morphs.length); morphs.forEach((_, i) => { w.u8(1); w.i8(i); });
+  for (const r of rigBones) { w.text(r.name); w.text(r.name); w.u8(0); w.i32(r.list.length); r.list.forEach(b => { w.u8(0); idx(bS, b); }); }
+  w.i32(0); w.i32(0);                                                     // rigid bodies, joints
+  return [[scene.name + '.pmx', w.bytes()], ...await texFiles(scene, mats, png)];
+}
+
 async function exportScene(scene, fmt, png) {
   switch (fmt) {
     case 'glb': return gltf(scene, png, true);
@@ -980,6 +1121,7 @@ async function exportScene(scene, fmt, png) {
     case 'smd': return smd(scene, png);
     case 'obj': return obj(scene, png);
     case 'brres': return brres(scene);
+    case 'pmx': return pmx(scene, png);
   }
   throw new Error('Unknown format ' + fmt);
 }

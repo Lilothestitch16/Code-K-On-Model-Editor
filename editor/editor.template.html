@@ -1,0 +1,776 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Code K-On! Model Editor</title>
+<meta name="claude:search" content="A browser-based 3D model viewer and editor for reverse-engineered game level packages (.PC, .PSP, .GCN levels with their tin and gfx texture banks). Drop the files in to inspect meshes, skeletons and textures, play character animation clips, move vertices, recolour them, swap textures and materials, then save the game files or export rigged, animated models to glTF, GLB, FBX, DAE, SMD or OBJ. A three-pane tool with an object tree, a framed 3D viewport with a playback bar, and an inspector, similar to a modding editor.">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@500;600;700&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#eef6f7,#121a24);--panel:light-dark(#ffffff,#18222e);--line:light-dark(#c9dfe3,#2a3a49);--ink:light-dark(#1a2433,#e3f1f3);--mute:light-dark(#566577,#93a8b6);--teal:#13a2b5;--teal-ink:light-dark(#0b7584,#4fd0e0);--violet:#7a52d1;--view:#1e1b3f;--sel:light-dark(#dff3f6,#1d3442)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 "IBM Plex Sans",system-ui,sans-serif;overflow:hidden}
+h1,h2,h3,button,.chakra{font-family:"Chakra Petch","IBM Plex Sans",sans-serif}
+button,select,input{font:inherit;color:inherit}
+:focus-visible{outline:2px solid var(--teal);outline-offset:2px}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<style>
+.app{display:grid;grid-template-rows:56px minmax(0,1fr) 30px;height:100dvh}
+header{display:flex;align-items:center;gap:10px;padding:0 14px;border-bottom:1px solid var(--line);background:var(--panel)}
+header h1{font-size:21px;font-weight:700;margin:0 auto 0 0;letter-spacing:.01em;white-space:nowrap;display:flex;align-items:center;gap:10px}
+header h1 svg{flex:none}
+.btn{display:inline-flex;align-items:center;gap:6px;min-height:38px;padding:0 14px;border-radius:10px 3px 10px 3px;border:1.5px solid var(--line);background:var(--panel);cursor:pointer;font-weight:600;font-size:14px;white-space:nowrap}
+.btn:hover{border-color:var(--teal)}
+.btn.primary{background:var(--teal);border-color:var(--teal);color:#fff}
+.btn.primary:hover{background:#0f8d9e}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+.menu{position:relative}
+.menu-list{position:absolute;right:0;top:44px;z-index:20;background:var(--panel);border:1.5px solid var(--line);border-radius:12px 4px 12px 4px;padding:6px;min-width:250px;display:none;box-shadow:0 10px 30px rgb(10 20 40/.25)}
+.menu-list.open{display:block}
+.menu-list button{display:flex;justify-content:space-between;width:100%;min-height:40px;padding:0 10px;border:0;background:none;border-radius:6px;cursor:pointer;text-align:left}
+.menu-list button:hover{background:var(--sel)}
+.menu-list small{color:var(--mute);font-family:"IBM Plex Sans",system-ui,sans-serif;font-weight:400}
+@media(max-width:760px){header .wide{display:none}header h1 span{display:none}}
+</style>
+<div class="app">
+<header>
+  <h1><svg width="30" height="30" viewBox="0 0 30 30" aria-hidden="true"><path d="M15 2 27 9v12l-12 7-12-7V9z" fill="none" stroke="#13a2b5" stroke-width="2.4"/><circle cx="15" cy="15" r="4.5" fill="#7a52d1"/><path d="M15 2v8M27 21l-7-4M3 21l7-4" stroke="#13a2b5" stroke-width="2"/></svg><span>Code K-On! Model Editor</span></h1>
+  <button class="btn" id="undo" title="Undo (Ctrl+Z)" disabled>Undo</button>
+  <button class="btn wide" id="redo" title="Redo (Ctrl+Y)" disabled>Redo</button>
+  <button class="btn" id="open">Open files</button>
+  <input type="file" id="fileIn" multiple hidden>
+  <button class="btn" id="save" disabled>Save game files</button>
+  <div class="menu">
+    <button class="btn primary" id="exportBtn" disabled aria-haspopup="true" aria-expanded="false">Export</button>
+    <div class="menu-list" id="exportMenu" role="menu">
+      <button data-f="glb" role="menuitem">GLB <small>single file, textures inside</small></button>
+      <button data-f="gltf" role="menuitem">glTF <small>.gltf + .bin + PNGs</small></button>
+      <button data-f="fbx" role="menuitem">FBX <small>binary 7.4, textures embedded</small></button>
+      <button data-f="dae" role="menuitem">DAE <small>COLLADA 1.4.1</small></button>
+      <button data-f="smd" role="menuitem">SMD <small>Valve static reference</small></button>
+      <button data-f="obj" role="menuitem">OBJ <small>with MTL</small></button>
+      <button data-f="brres" role="menuitem">BRRES <small>Wii MDL0 v9, textures and animations inside</small></button>
+      <button data-f="pmx" role="menuitem">PMX <small>MikuMikuDance model, textures beside it</small></button>
+    </div>
+  </div>
+</header>
+
+<style>
+main{display:grid;grid-template-columns:290px minmax(0,1fr) 310px;min-height:0}
+aside{overflow:auto;background:var(--panel);border-right:1px solid var(--line);padding:12px 12px 24px}
+aside.right{border-right:0;border-left:1px solid var(--line)}
+aside h2{font-size:15px;font-weight:600;margin:16px 0 6px;color:var(--teal-ink);display:flex;justify-content:space-between;align-items:baseline}
+aside h2:first-child{margin-top:2px}
+aside h2 small{font-family:"IBM Plex Sans",system-ui,sans-serif;font-weight:400;color:var(--mute);font-size:13px}
+.list{list-style:none;margin:0;padding:0}
+.list li{display:flex;align-items:center;gap:8px;padding:7px 8px;border-radius:8px;cursor:pointer;min-height:40px}
+.list li:hover{background:var(--sel)}
+.list li.on{background:var(--sel);box-shadow:inset 3px 0 0 var(--teal)}
+.list li>span:not(.meta){flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.list .meta{color:var(--mute);font-size:13px;margin-left:auto;white-space:nowrap}
+.list input[type=checkbox]{width:18px;height:18px;accent-color:var(--teal);flex:none}
+.tex-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(70px,1fr));gap:6px}
+.tex-grid button{padding:0;border:1.5px solid var(--line);border-radius:8px 2px 8px 2px;overflow:hidden;background:repeating-conic-gradient(#d5e3e6 0 25%,#fff 0 50%) 0 0/12px 12px;cursor:pointer;aspect-ratio:1;position:relative}
+.tex-grid button.on{border-color:var(--teal);box-shadow:0 0 0 2px var(--teal)}
+.tex-grid canvas{width:100%;height:100%;display:block;object-fit:contain}
+.tex-grid span{position:absolute;left:3px;bottom:2px;font-size:11px;background:rgb(255 255 255/.85);color:#1a2433;padding:0 3px;border-radius:3px}
+.files{font-size:13px;color:var(--mute)}
+.files b{color:var(--ink);font-weight:600}
+.mat-row{display:grid;grid-template-columns:auto minmax(0,1fr);gap:8px;align-items:center;margin:4px 0}
+select,input[type=number],input[type=text]{min-height:36px;border:1.5px solid var(--line);border-radius:6px;background:var(--panel);padding:0 8px;font-size:16px}
+@media(min-width:900px){select,input[type=number],input[type=text]{font-size:14px}}
+</style>
+<main>
+<aside id="left">
+  <h2>Files <small id="platTag"></small></h2>
+  <div class="files" id="files">Nothing loaded yet.</div>
+  <div id="levelPick"></div>
+  <h2>Objects <small id="objCount"></small></h2>
+  <ul class="list" id="objList"></ul>
+  <h2>Materials <small>texture used</small></h2>
+  <div id="matList" class="files">Load a tin file to see materials.</div>
+  <h2>Textures <small id="texCount"></small></h2>
+  <div class="tex-grid" id="texGrid"></div>
+</aside>
+
+<style>
+.stage{position:relative;padding:12px;background:var(--bg);min-height:0;display:flex;flex-direction:column;gap:8px}
+.frame{position:relative;flex:1;min-height:0;background:radial-gradient(120% 90% at 50% 0,#2b2760 0,var(--view) 60%);border:2px solid var(--teal);border-radius:34px 6px 34px 6px;overflow:hidden}
+.frame::before,.frame::after{content:"";position:absolute;width:54px;height:54px;border:3px solid #6fe3f1;pointer-events:none;z-index:2}
+.frame::before{top:10px;right:10px;border-left:0;border-bottom:0;border-radius:0 14px 0 0}
+.frame::after{bottom:10px;left:10px;border-right:0;border-top:0;border-radius:0 0 0 14px}
+.frame canvas{display:block;width:100%;height:100%;touch-action:none}
+.empty[hidden]{display:none}
+.empty{position:absolute;inset:0;display:grid;place-items:center;text-align:center;color:#d8f4f8;padding:24px;z-index:1}
+.empty h2{font-size:clamp(26px,3.4vw,40px);line-height:1.05;margin:0 0 10px;font-weight:700;color:#fff}
+.empty p{max-width:44ch;margin:0 auto 18px;color:#b9d9e2}
+.empty .btn{background:#13a2b5;border-color:#13a2b5;color:#fff;min-height:46px;padding:0 22px;font-size:16px}
+.frame.drag{box-shadow:inset 0 0 0 4px #6fe3f1}
+.tools{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.tools .btn,.tog{min-height:36px}
+.seg{display:inline-flex;border:1.5px solid var(--line);border-radius:10px 3px 10px 3px;overflow:hidden;background:var(--panel)}
+.seg button{border:0;background:none;min-height:36px;padding:0 12px;cursor:pointer;font-weight:600;font-size:14px}
+.seg button[aria-pressed=true]{background:var(--teal);color:#fff}
+.tog{display:inline-flex;align-items:center;gap:6px;min-height:36px;padding:0 10px;border:1.5px solid var(--line);border-radius:8px;background:var(--panel);cursor:pointer;font-size:14px;user-select:none}
+.tog input{accent-color:var(--violet);width:16px;height:16px}
+.anim{display:flex;flex-wrap:wrap;gap:6px;align-items:center;padding:6px 8px;border:1.5px solid var(--line);border-radius:12px 3px 12px 3px;background:var(--panel)}
+.anim[hidden]{display:none}
+.anim select{max-width:260px}
+.anim input[type=range]{flex:1;min-width:120px;accent-color:var(--violet);height:36px}
+.flbl{font-family:"IBM Plex Mono",monospace;font-size:13px;color:var(--mute);min-width:76px;text-align:right}
+.hint{position:absolute;left:18px;top:14px;z-index:2;color:#bfe9f0;font-size:13px;pointer-events:none;max-width:60%}
+</style>
+<section class="stage">
+  <div class="tools" id="tools">
+    <div class="seg" role="group" aria-label="Edit mode">
+      <button id="mObj" aria-pressed="true">Object</button>
+      <button id="mVert" aria-pressed="false">Vertex</button>
+    </div>
+    <label class="tog"><input type="checkbox" id="tTex" checked>Textures</label>
+    <label class="tog"><input type="checkbox" id="tCol">Vertex colours</label>
+    <label class="tog"><input type="checkbox" id="tWire">Wireframe</label>
+    <label class="tog" title="Draw only front faces, as the games do. Exports follow this setting."><input type="checkbox" id="tCull" checked>Backface culling</label>
+    <label class="tog"><input type="checkbox" id="tNrm">Normals</label>
+    <label class="tog"><input type="checkbox" id="tGrid" checked>Grid</label>
+    <label class="tog" id="tSkelWrap" hidden><input type="checkbox" id="tSkel">Skeleton</label>
+    <button class="btn" id="frameBtn" title="Frame all (F)">Frame all</button>
+  </div>
+  <div class="anim" id="animBar" hidden>
+    <button class="btn" id="play" aria-label="Play">Play</button>
+    <select id="clipSel" aria-label="Animation clip"></select>
+    <input type="range" id="scrub" min="0" max="0" value="0" aria-label="Frame">
+    <span id="frameLbl" class="flbl">0 / 0</span>
+    <label class="tog"><select id="speed" aria-label="Speed"><option value="0.25">¼×</option><option value="0.5">½×</option><option value="1" selected>1×</option><option value="2">2×</option></select></label>
+    <label class="tog"><input type="checkbox" id="loop" checked>Loop</label>
+  </div>
+  <div class="frame" id="frame">
+    <div class="hint" id="hint"></div>
+    <canvas id="view"></canvas>
+    <div class="empty" id="empty">
+      <div>
+        <h2>Drop a level to start</h2>
+        <p>Add the level (.PC, .PSP or .GCN) together with its tin and gfx files. Files from all three platforms can be dropped at once; each level is paired with its own textures.</p>
+        <button class="btn" id="open2">Open files</button>
+      </div>
+    </div>
+  </div>
+</section>
+
+<style>
+.insp p{margin:4px 0 10px;color:var(--mute);font-size:14px}
+.kv{display:grid;grid-template-columns:auto minmax(0,1fr);gap:3px 12px;font-size:14px;margin:0 0 10px}
+.kv dt{color:var(--mute)}.kv dd{margin:0;font-family:"IBM Plex Mono",monospace;font-size:13px;overflow-wrap:anywhere}
+.fields{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin-bottom:8px}
+.fields.two{grid-template-columns:repeat(2,minmax(0,1fr))}.fields.four{grid-template-columns:repeat(4,minmax(0,1fr))}
+.fields label{display:flex;flex-direction:column;font-size:12px;color:var(--mute);gap:2px}
+.fields input{width:100%;font-family:"IBM Plex Mono",monospace}
+.row{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0 12px}
+.preview{width:100%;border-radius:12px 3px 12px 3px;border:1.5px solid var(--line);background:repeating-conic-gradient(#d5e3e6 0 25%,#fff 0 50%) 0 0/14px 14px;image-rendering:auto}
+.swatch{width:100%;height:36px;border-radius:6px;border:1.5px solid var(--line);padding:0}
+footer{display:flex;align-items:center;gap:16px;padding:0 14px;border-top:1px solid var(--line);background:var(--panel);font-size:13px;color:var(--mute);white-space:nowrap;overflow:hidden}
+footer #msg{color:var(--ink);overflow:hidden;text-overflow:ellipsis}
+@media(max-width:1100px){main{grid-template-columns:250px minmax(0,1fr) 270px}}
+@media(max-width:860px){body{overflow:auto}.app{height:auto;min-height:100dvh}main{grid-template-columns:1fr}.stage{order:-1;height:70dvh}aside,aside.right{border:0;border-top:1px solid var(--line)}}
+</style>
+<aside class="right insp" id="insp">
+  <h2>Inspector</h2>
+  <p>Select an object, a vertex or a texture to see and edit its data.</p>
+</aside>
+</main>
+<footer><span id="stat">No level</span><span id="msg">Ready.</span></footer>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/three@0.147.0/build/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.147.0/examples/js/controls/OrbitControls.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.147.0/examples/js/controls/TransformControls.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.147.0/examples/js/helpers/VertexNormalsHelper.js"></script>
+<script>
+/*@@CORE@@*/
+</script>
+<script>
+/*@@EXPORT@@*/
+</script>
+<script>
+{
+const K = CodeK, X = CodeKExport, $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+const msg = t => { $('msg').textContent = t; };
+
+// ------------------------------------------------------------ state
+const S = { files: [], levels: [], cur: null, mode: 'obj', selMesh: -1, selVerts: [], selTex: -1, undo: [], redo: [] };
+const anim = { clip: -1, frame: 0, playing: false, last: 0 };
+// cur = {level:{name,bytes,parsed}, tin:{...}, gfx:{...}, scene}
+
+// ------------------------------------------------------------ three setup
+const canvas = $('view'), frame = $('frame');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: false });
+renderer.setPixelRatio(Math.min(2, devicePixelRatio));
+renderer.outputEncoding = THREE.sRGBEncoding;
+renderer.setClearColor(0x1e1b3f);
+const scene3 = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(50, 1, 0.01, 500);
+camera.position.set(-6, 3, 4);
+const orbit = new THREE.OrbitControls(camera, canvas);
+orbit.enableDamping = true;
+const gizmo = new THREE.TransformControls(camera, canvas);
+gizmo.setSize(0.8);
+gizmo.addEventListener('dragging-changed', e => { orbit.enabled = !e.value; if (e.value) beginGizmo(); else endGizmo(); });
+gizmo.addEventListener('objectChange', onGizmo);
+scene3.add(gizmo);
+const grid = new THREE.GridHelper(20, 20, 0x4fd0e0, 0x3a3670); grid.material.opacity = 0.45; grid.material.transparent = true;
+scene3.add(grid);
+const root = new THREE.Group(); scene3.add(root);
+const pivot = new THREE.Object3D(); scene3.add(pivot);
+let objs = [], normalHelpers = [], points = null, selPoints = null, texCache = [];
+
+function resize() {
+  const r = frame.getBoundingClientRect();
+  renderer.setSize(r.width, r.height, false); camera.aspect = r.width / Math.max(1, r.height); camera.updateProjectionMatrix();
+}
+new ResizeObserver(resize).observe(frame);
+(function loop(now) { requestAnimationFrame(loop); if (typeof tickAnim === 'function') tickAnim(now || 0); orbit.update(); renderer.render(scene3, camera); })();
+
+// ------------------------------------------------------------ file intake
+async function readFiles(list) {
+  for (const f of list) {
+    const bytes = new Uint8Array(await f.arrayBuffer());
+    const kind = K.sniff(f.name, bytes);
+    if (kind === 'unknown') { msg(`Skipped ${f.name}: not a level, tin, gfx file or character pack.`); continue; }
+    try {
+      const e = { name: f.name, bytes, kind };
+      if (kind === 'level') e.parsed = K.parseLevel(bytes);
+      if (kind === 'fmdx') e.parsed = K.NJ.parseMany([{ name: f.name, bytes }]);
+      if (kind === 'cam' || kind === 'databin') e.parsed = K.markerScene(kind === 'cam' ? 'cam' : 'data', bytes);
+      if (kind === 'tin') e.parsed = K.parseTin(bytes);
+      if (kind === 'gfx') { const L = K.loadBytes(bytes); e.size = L.data.length; e.le = L.le; }
+      S.files = S.files.filter(x => x.name !== f.name); S.files.push(e);
+    } catch (err) { msg(`Could not read ${f.name}: ${err.message}`); }
+  }
+  pairUp();
+}
+function pairUp() {
+  const levels = S.files.filter(f => f.kind === 'level' || f.kind === 'fmdx' || f.kind === 'cam' || f.kind === 'databin'), tins = S.files.filter(f => f.kind === 'tin'), gfxs = S.files.filter(f => f.kind === 'gfx');
+  const base = n => n.replace(/\.[^.]+$/, '').toLowerCase();
+  S.levels = levels.map(lv => {
+    if (lv.kind === 'fmdx') return { level: lv, tin: null, gfx: null, fmdx: true };
+    if (lv.kind === 'cam' || lv.kind === 'databin') return { level: lv, tin: null, gfx: null, markers: true };   // one entry per pack; a combined one is added below
+    const plat = lv.parsed.platform, b = base(lv.name);
+    const tin = tins.find(t => t.parsed.platform === plat && base(t.name).replace(/tin$/, '') === b) || tins.find(t => t.parsed.platform === plat);
+    let gfx = null;
+    if (tin) { const need = Math.max(0, ...tin.parsed.textures.filter(t => t.offset !== 0xFFFFFFFF).map(t => t.offset + t.size)); gfx = gfxs.find(g => g.size === need && g.le === tin.parsed.le); }
+    return { level: lv, tin, gfx };
+  });
+  const packs = levels.filter(f => f.kind === 'fmdx');
+  const bodies = packs.filter(f => f.parsed.meshes.some(m => /body/i.test(m.name)));
+  if (packs.length > 1 && packs.length <= 4 && bodies.length <= 1) {   // body + hair (+ ...) opened together: one character with one rig
+    try {
+      const parsed = K.NJ.parseMany(packs.map(f => ({ name: f.name, bytes: f.bytes })));
+      S.levels.push({ level: { name: packs.map(f => f.name.replace(/\.bin$/i, '')).join('_'), label: packs.map(f => f.name.replace(/\.bin$/i, '')).join(' + '), kind: 'fmdx', parsed }, tin: null, gfx: null, fmdx: true, combined: true });
+    } catch (err) { msg('Could not combine the packs: ' + err.message); }
+  }
+  if (!S.levels.length && tins.length) {   // textures only
+    const tin = tins[0], need = Math.max(0, ...tin.parsed.textures.filter(t => t.offset !== 0xFFFFFFFF).map(t => t.offset + t.size));
+    S.levels = [{ level: null, tin, gfx: gfxs.find(g => g.size === need) }];
+  }
+  if (S.levels.length) activate(S.levels.length - 1); else renderFiles();
+}
+
+function activate(i) {
+  const L = S.levels[i]; if (L.markers) $('tCol').checked = true;   // markers are coloured per zone / entity kind
+  S.cur = L; S.undo = []; S.redo = []; S.selMesh = -1; S.selVerts = []; S.selTex = -1;
+  if (L.gfx && L.tin && !L.gfx.parsed) L.gfx.parsed = K.parseGfx(L.gfx.bytes, L.tin.parsed);
+  const tin = L.tin && L.tin.parsed, gfx = L.gfx && L.gfx.parsed;
+  L.scene = {
+    name: (L.level ? L.level.name : L.tin.name).replace(/\./g, '_'),
+    meshes: L.level ? L.level.parsed.meshes : [],
+    textures: L.fmdx ? L.level.parsed.textures : gfx ? gfx.textures : [],
+    materialSingle: L.markers ? null : L.fmdx ? (m => { const x = L.level.parsed.materials[m]; return !!(x && x.singleSided); }) : null,
+    materialTexture: L.markers ? (() => null) : L.fmdx ? (m => { const x = L.level.parsed.materials[m]; return x && x.texture >= 0 ? x.texture : null; })
+      : (m => { if (tin && tin.anims.length && m < tin.anims.length) m = tin.anims[m].index;   // mesh ids index the animation table
+          return tin && m < tin.materials.length && gfx && tin.materials[m].texture < gfx.textures.length ? tin.materials[m].texture : null; })
+  };
+  buildTextures(); buildScene(); renderFiles(); renderObjects(); renderMaterials(); renderTextures(); inspectNone(); frameAll('char'); setupAnim();
+  $('empty').hidden = !!L.level; $('exportBtn').disabled = !L.level; updUndo();
+  $('save').disabled = !!L.markers;   // camera / entity markers: view and export only
+  const p = L.level && !L.markers ? L.level.parsed : null;
+  if (L.markers) { $('stat').textContent = L.level.parsed.info + ' · own coordinate space (not aligned with a level)'; $('platTag').textContent = ''; msg(`Loaded ${L.level.name}: ${L.level.parsed.info}. Vertex colours show zones / entity kinds.`); return; }
+  $('stat').textContent = p ? `${K.PLATFORM[p.platform] || p.platform} · ${p.chunks.map(c => c.tag).join(' ')}` : 'Textures only';
+  $('platTag').textContent = p ? K.PLATFORM[p.platform] : (tin ? K.PLATFORM[tin.platform] : '');
+  msg(L.level ? `Loaded ${L.level.name}: ${L.scene.meshes.length} objects, ${L.scene.textures.length} textures.` : 'Loaded textures.');
+}
+
+function renderFiles() {
+  const L = S.cur;
+  if (!L) { $('files').textContent = 'Nothing loaded yet.'; return; }
+  const row = (lab, f) => `<div>${lab}: ${f ? `<b>${esc(f.name)}</b>` : '<i>missing</i>'}</div>`;
+  $('files').innerHTML = L.fmdx ? (L.combined ? `<div>Character packs combined: <b>${esc(L.level.label)}</b></div>` : row('Character pack', L.level)) + `<div>${L.level.parsed.entries.length} files: models, node names and textures inside</div>`
+    : row('Level', L.level) + row('Texture directory', L.tin) + row('Texture bank', L.gfx);
+  $('levelPick').innerHTML = S.levels.length > 1 ? `<label class="mat-row"><span>Level</span><select id="lvSel">${S.levels.map((l, i) =>
+    `<option value="${i}" ${l === L ? 'selected' : ''}>${esc(l.level ? (l.level.label || l.level.name) : l.tin.name)} (${K.PLATFORM[(l.level || l.tin).parsed.platform]})</option>`).join('')}</select></label>` : '';
+  const sel = $('lvSel'); if (sel) sel.onchange = () => activate(+sel.value);
+}
+
+// ------------------------------------------------------------ textures & materials
+function buildTextures() {
+  texCache.forEach(t => t.dispose());
+  texCache = S.cur.scene.textures.map(t => makeTex(t));
+}
+function makeTex(t) {
+  const tx = new THREE.DataTexture(new Uint8Array(t.rgba.buffer.slice(0)), t.width, t.height, THREE.RGBAFormat);
+  tx.flipY = false; tx.wrapS = tx.wrapT = THREE.RepeatWrapping; tx.encoding = THREE.sRGBEncoding;
+  tx.magFilter = THREE.LinearFilter; tx.minFilter = THREE.LinearMipmapLinearFilter; tx.generateMipmaps = true; tx.needsUpdate = true;
+  return tx;
+}
+function softAlpha(t) {
+  if (t._soft === undefined) { let n = 0; for (let i = 3; i < t.rgba.length; i += 4) if (t.rgba[i] > 0 && t.rgba[i] < 240) n++; t._soft = n > t.rgba.length / 4 * 0.05; }
+  return t._soft;
+}
+function makeMaterial(mid) {
+  const sc = S.cur.scene, ti = sc.materialTexture(mid), tex = ti != null ? sc.textures[ti] : null, soft = !!tex && softAlpha(tex);
+  const single = sc.materialSingle ? sc.materialSingle(mid) : false;   // outline hulls: only the rim behind the face shows
+  return new THREE.MeshBasicMaterial({ map: $('tTex').checked && ti != null ? texCache[ti] : null, color: ti == null ? 0x9fb7c4 : 0xffffff,
+    vertexColors: $('tCol').checked, wireframe: $('tWire').checked, side: single || $('tCull').checked ? THREE.FrontSide : THREE.DoubleSide,
+    transparent: soft && $('tTex').checked, depthWrite: !soft, alphaTest: soft ? 0 : 0.25 });
+}
+
+// ------------------------------------------------------------ scene build
+const conv = m => [1, 1, 1];   // game space is right-handed Y-up: shown as is (see exporters)
+function meshGeometry(m) {
+  const s = m.scale, n = m.P.length, g = new THREE.BufferGeometry(), c = conv(m);
+  const pos = new Float32Array(n * 3), nrm = new Float32Array(n * 3), uv = new Float32Array(n * 2), col = new Float32Array(n * 4);
+  for (let i = 0; i < n; i++) {
+    const p = m.P[i], q = m.N[i] || [0, 1, 0];
+    pos.set([p[0] * s * c[0], p[1] * s * c[1], p[2] * s * c[2]], i * 3); nrm.set([q[0] * c[0], q[1] * c[1], q[2] * c[2]], i * 3);
+    uv.set([m.UV[i][0], 1 + m.UV[i][1]], i * 2); col.set([m.C[i][0] / 255, m.C[i][1] / 255, m.C[i][2] / 255, 1], i * 4);
+  }
+  g.setAttribute('position', new THREE.BufferAttribute(pos, 3)); g.setAttribute('normal', new THREE.BufferAttribute(nrm, 3));
+  g.setAttribute('uv', new THREE.BufferAttribute(uv, 2)); g.setAttribute('color', new THREE.BufferAttribute(col, 4));
+  const tris = m.T.slice().sort((a, b) => a[3] - b[3]), idx = [], mats = [];
+  let start = 0;
+  tris.forEach((t, i) => {
+    idx.push(t[0], t[2], t[1]);          // clockwise game fronts -> counter-clockwise
+    if (i === tris.length - 1 || tris[i + 1][3] !== t[3]) { g.addGroup(start * 3, (i - start + 1) * 3, mats.length); mats.push(t[3]); start = i + 1; }
+  });
+  g.setIndex(idx); g.computeBoundingSphere();
+  return { g, mats };
+}
+function buildScene() {
+  for (const o of objs) { o.geometry.dispose(); [].concat(o.material).forEach(m => m.dispose()); root.remove(o); }
+  objs = [];
+  S.cur.scene.meshes.forEach((m, i) => {
+    if (m._seen === undefined) { m._seen = true; if (/_WIRE/i.test(m.name) || m.hiddenDefault) m.hidden = true; }   // devirtualise-effect copy (*_WIRE, *_WIREFRA, *_WIREFR)
+    const { g, mats } = meshGeometry(m);
+    const o = new THREE.Mesh(g, mats.map(makeMaterial)); o.userData = { i, mats }; o.visible = !m.hidden;
+    root.add(o); objs.push(o);
+  });
+  refreshHelpers();
+}
+function refreshMesh(i) {
+  const m = S.cur.scene.meshes[i], o = objs[i], s = m.scale, g = o.geometry, c = conv(m);
+  const pos = g.attributes.position.array, nrm = g.attributes.normal.array, uv = g.attributes.uv.array, col = g.attributes.color.array;
+  m.P.forEach((p, k) => {
+    const q = m.N[k] || [0, 1, 0];
+    pos.set([p[0] * s * c[0], p[1] * s * c[1], p[2] * s * c[2]], k * 3); nrm.set([q[0] * c[0], q[1] * c[1], q[2] * c[2]], k * 3);
+    uv.set([m.UV[k][0], 1 + m.UV[k][1]], k * 2); col.set([m.C[k][0] / 255, m.C[k][1] / 255, m.C[k][2] / 255, 1], k * 4);
+  });
+  for (const a of ['position', 'normal', 'uv', 'color']) g.attributes[a].needsUpdate = true;
+  g.computeBoundingSphere(); refreshHelpers(); if (S.mode === 'vert') showPoints();
+}
+function refreshMaterials() {
+  for (const o of objs) { [].concat(o.material).forEach(m => m.dispose()); o.material = o.userData.mats.map(makeMaterial); }
+}
+function refreshHelpers() {
+  normalHelpers.forEach(h => { scene3.remove(h); h.geometry.dispose(); }); normalHelpers = [];
+  if (!$('tNrm').checked) return;
+  for (const o of objs) if (o.visible) { const h = new THREE.VertexNormalsHelper(o, 0.15, 0xffc14d); scene3.add(h); normalHelpers.push(h); }
+}
+function frameAll(focus) {
+  const box = new THREE.Box3();
+  const pick = focus === 'char' ? objs.filter(o => o.visible && S.cur.scene.meshes[o.userData.i].skin) : [];
+  (pick.length ? pick : objs).forEach(o => { if (o.visible) box.expandByObject(o); });
+  if (box.isEmpty()) return;
+  const c = box.getCenter(new THREE.Vector3()), r = box.getSize(new THREE.Vector3()).length() / 2 || 1;
+  // look at what the scene is built to be seen from: characters face +Z, HUD panels face +X
+  const ms = S.cur.scene.meshes, hudOnly = ms.some(m => m.space === 'screen') && !ms.some(m => m.skin);
+  const dir = hudOnly ? new THREE.Vector3(1, 0.12, 0) : new THREE.Vector3(0, 0.18, 1);
+  orbit.target.copy(c); camera.position.copy(c).add(dir.normalize().multiplyScalar(r / Math.sin(camera.fov * Math.PI / 360) * 1.05));
+  camera.near = r / 100; camera.far = r * 100; camera.updateProjectionMatrix();
+  if (!pick.length) grid.position.y = box.min.y;
+}
+
+// ------------------------------------------------------------ side panels
+function renderObjects() {
+  const ms = S.cur.scene.meshes;
+  $('objCount').textContent = ms.length ? ms.length + ' total' : '';
+  $('objList').innerHTML = ms.map((m, i) => `<li data-i="${i}" class="${i === S.selMesh ? 'on' : ''}"><input type="checkbox" ${m.hidden ? '' : 'checked'} aria-label="Show ${esc(m.name)}">
+    <span>${esc(m.name)}</span><span class="meta">${m.kind === 'world' ? 'world' : 'object'} · ${m.T.length} tris</span></li>`).join('') || '<li class="files">No geometry in this set.</li>';
+}
+$('objList').addEventListener('click', e => {
+  const li = e.target.closest('li[data-i]'); if (!li) return; const i = +li.dataset.i;
+  if (e.target.matches('input')) { S.cur.scene.meshes[i].hidden = !e.target.checked; objs[i].visible = e.target.checked; refreshHelpers(); return; }
+  selectMesh(i);
+});
+function renderMaterials() {
+  const tin = S.cur.tin && S.cur.tin.parsed, n = S.cur.scene.textures.length;
+  if (S.cur.fmdx) {
+    $('matList').innerHTML = S.cur.level.parsed.materials.map((m, i) => `<div class="mat-row"><span>mat${String(i).padStart(2, '0')}</span><span>${esc(m.texName || 'no texture')}</span></div>`).join('');
+    return;
+  }
+  if (!tin) { $('matList').textContent = 'Load a tin file to see materials.'; return; }
+  const used = new Set(S.cur.scene.meshes.flatMap(m => m.T.map(t => tin.anims.length && t[3] < tin.anims.length ? tin.anims[t[3]].index : t[3])));
+  $('matList').innerHTML = tin.materials.map((m, i) => `<label class="mat-row"><span>mat${String(i).padStart(2, '0')}${used.has(i) ? '' : ' (unused)'}</span>
+    <select data-m="${i}">${Array.from({ length: Math.max(n, m.texture + 1) }, (_, t) => `<option value="${t}" ${t === m.texture ? 'selected' : ''}>tex${String(t).padStart(2, '0')}</option>`).join('')}</select></label>`).join('');
+}
+$('matList').addEventListener('change', e => {
+  const s = e.target.closest('select[data-m]'); if (!s) return;
+  const m = S.cur.tin.parsed.materials[+s.dataset.m], before = m.texture;
+  m.texture = +s.value; S.cur.tinDirty = true;
+  pushUndo({ type: 'mat', m, before, after: m.texture }); refreshMaterials(); msg(`mat${s.dataset.m} now uses tex${String(m.texture).padStart(2, '0')}.`);
+});
+function renderTextures() {
+  const ts = S.cur.scene.textures;
+  $('texCount').textContent = ts.length ? ts.length + ' total' : '';
+  $('texGrid').innerHTML = ts.map((t, i) => `<button data-t="${i}" class="${i === S.selTex ? 'on' : ''}" title="${esc(t.name)} ${t.width}×${t.height}"><canvas width="${t.width}" height="${t.height}"></canvas><span>${i}</span></button>`).join('');
+  ts.forEach((t, i) => paintCanvas($('texGrid').children[i].firstChild, t));
+}
+function paintCanvas(cv, t) { cv.width = t.width; cv.height = t.height; cv.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(t.rgba), t.width, t.height), 0, 0); }
+$('texGrid').addEventListener('click', e => { const b = e.target.closest('button[data-t]'); if (b) inspectTexture(+b.dataset.t); });
+
+// ------------------------------------------------------------ inspector
+function inspectNone() { $('insp').innerHTML = '<h2>Inspector</h2><p>Select an object, a vertex or a texture to see and edit its data.</p>'; }
+function selectMesh(i) {
+  S.selMesh = i; S.selVerts = []; S.selTex = -1; gizmo.detach();
+  renderObjects(); renderTextures();
+  objs.forEach((o, k) => [].concat(o.material).forEach(m => { m.color.setHex(k === i ? 0xc8f4ff : (S.cur.scene.materialTexture(o.userData.mats[0]) == null ? 0x9fb7c4 : 0xffffff)); }));
+  if (S.mode === 'vert') showPoints();
+  inspectMesh();
+}
+function inspectMesh() {
+  const m = S.cur.scene.meshes[S.selMesh]; if (!m) return inspectNone();
+  const mats = [...new Set(m.T.map(t => t[3]))];
+  $('insp').innerHTML = `<h2>${esc(m.name)}</h2>
+  <dl class="kv"><dt>Kind</dt><dd>${m.kind === 'world' ? 'World mesh (MWLD)' : 'Dynamic object (DYNO)'}</dd><dt>Encoding</dt><dd>${esc(m.source)}</dd>
+  <dt>Vertices</dt><dd>${m.P.length}</dd><dt>Triangles</dt><dd>${m.T.length}</dd><dt>Materials</dt><dd>${mats.map(x => 'mat' + String(x).padStart(2, '0')).join(', ')}</dd>
+  <dt>Unit</dt><dd>${m.kind === 'world' ? '256 per metre' : '4096 per metre (4.12 fixed)'}</dd>
+  <dt>Space</dt><dd>${m.space === 'screen' ? 'HUD panel, faces +X' : 'Right-handed, Y up'}</dd>
+  ${m.skin ? `<dt>Skeleton</dt><dd>${m.skin.parents.length} bones, ${m.skin.clips.length} clips</dd>` : ''}</dl>
+  <h2>Move all vertices <small>game units</small></h2>
+  <div class="fields"><label>X<input type="number" id="dx" value="0"></label><label>Y (up)<input type="number" id="dy" value="0"></label><label>Z<input type="number" id="dz" value="0"></label></div>
+  <div class="row"><button class="btn" id="doMove">Move</button></div>
+  <h2>Scale <small>percent, about the centre</small></h2>
+  <div class="fields two"><label>Scale<input type="number" id="sc" value="100"></label></div>
+  <div class="row"><button class="btn" id="doScale">Scale</button><button class="btn" id="doRot">Rotate 90° around up</button></div>
+  <h2>Vertex colour</h2>
+  <div class="fields two"><label>Colour<input type="color" class="swatch" id="vcAll" value="#ffffff"></label><label>Alpha<input type="number" id="vaAll" min="0" max="255" value="255"></label></div>
+  <div class="row"><button class="btn" id="doTint">Set on all vertices</button></div>
+  <p>Edits are written back into the same vertex records on save, so vertex and triangle counts stay fixed.</p>`;
+  const nums = id => +$(id).value || 0;
+  $('doMove').onclick = () => editMesh('Move', p => [p[0] + nums('dx'), p[1] + nums('dy'), p[2] + nums('dz')]);
+  $('doScale').onclick = () => { const k = nums('sc') / 100, c = centre(m); editMesh('Scale', p => p.map((v, a) => c[a] + (v - c[a]) * k)); };
+  $('doRot').onclick = () => { const c = centre(m); editMesh('Rotate', p => [c[0] - (p[2] - c[2]), p[1], c[2] + (p[0] - c[0])], n => [-n[2], n[1], n[0]]); };
+  $('doTint').onclick = () => { const h = $('vcAll').value, a = Math.max(0, Math.min(255, nums('vaAll'))); const c = [1, 3, 5].map(k => parseInt(h.substr(k, 2), 16)).concat(a);
+    record(S.selMesh); m.C = m.C.map(() => c.slice()); refreshMesh(S.selMesh); msg('Vertex colour set on ' + m.name + '.'); };
+}
+const centre = m => [0, 1, 2].map(a => (Math.min(...m.P.map(p => p[a])) + Math.max(...m.P.map(p => p[a]))) / 2);
+function editMesh(label, fp, fn) {
+  const m = S.cur.scene.meshes[S.selMesh]; record(S.selMesh);
+  m.P = m.P.map(p => m.skin ? fp(p) : fp(p).map(Math.round)); if (fn) m.N = m.N.map(n => fn(n));
+  refreshMesh(S.selMesh); msg(`${label} applied to ${m.name}.`);
+}
+function inspectVerts() {
+  const m = S.cur.scene.meshes[S.selMesh];
+  if (!m || !S.selVerts.length) { inspectMesh(); return; }
+  if (S.selVerts.length > 1) {
+    $('insp').innerHTML = `<h2>${S.selVerts.length} vertices</h2><p>Drag the gizmo to move them together. Shift-click adds or removes a vertex.</p>`; return;
+  }
+  const i = S.selVerts[0], p = m.P[i], uv = m.UV[i], c = m.C[i], n = m.N[i];
+  const hex = '#' + c.slice(0, 3).map(v => v.toString(16).padStart(2, '0')).join('');
+  $('insp').innerHTML = `<h2>Vertex ${i} <small>${esc(m.name)}</small></h2>
+  <h2>Position <small>game units, Y up${m.skin ? ', bind pose' : ''}</small></h2>
+  <div class="fields">${['X', 'Y', 'Z'].map((a, k) => `<label>${a}<input type="number" step="1" data-p="${k}" value="${p[k]}"></label>`).join('')}</div>
+  <h2>UV <small>v runs −1 (top) to 0</small></h2>
+  <div class="fields two">${['U', 'V'].map((a, k) => `<label>${a}<input type="number" step="0.01" data-u="${k}" value="${+uv[k].toFixed(4)}"></label>`).join('')}</div>
+  <h2>Colour</h2>
+  <div class="fields two"><label>RGB<input type="color" class="swatch" id="vc" value="${hex}"></label><label>Alpha<input type="number" min="0" max="255" id="va" value="${c[3]}"></label></div>
+  <h2>Normal</h2>
+  <div class="fields">${['X', 'Y', 'Z'].map((a, k) => `<label>${a}<input type="number" step="0.01" data-n="${k}" value="${+n[k].toFixed(3)}"></label>`).join('')}</div>
+  <dl class="kv"><dt>Stored copies</dt><dd>${m.recs[i].map(r => r.enc).join(' + ') || 'none'}</dd>
+  ${m.skin ? (() => { const v = m.skin.sv[i]; return `<dt>Weights</dt><dd>Bone${String(v[2]).padStart(2, '0')} ${(v[3] === 255 ? 100 : v[4] / (v[4] + v[5]) * 100).toFixed(0)}%${v[3] !== 255 ? `, Bone${String(v[3]).padStart(2, '0')} ${(v[5] / (v[4] + v[5]) * 100).toFixed(0)}%` : ''}</dd>`; })() : ''}</dl>`;
+  $('insp').oninput = null;
+  $('insp').onchange = e => {
+    const t = e.target; record(S.selMesh);
+    if (t.dataset.p !== undefined) m.P[i][+t.dataset.p] = m.skin ? +t.value : Math.round(+t.value);
+    else if (t.dataset.u !== undefined) m.UV[i][+t.dataset.u] = +t.value;
+    else if (t.dataset.n !== undefined) { m.N[i][+t.dataset.n] = +t.value; }
+    else if (t.id === 'vc') { const h = t.value; m.C[i] = [1, 3, 5].map(k => parseInt(h.substr(k, 2), 16)).concat(m.C[i][3]); }
+    else if (t.id === 'va') m.C[i][3] = Math.max(0, Math.min(255, +t.value | 0));
+    refreshMesh(S.selMesh); placePivot();
+  };
+}
+function inspectTexture(i) {
+  S.selTex = i; renderTextures();
+  const t = S.cur.scene.textures[i], L = t.layout, users = (S.cur.fmdx ? S.cur.level.parsed.materials : S.cur.tin ? S.cur.tin.parsed.materials : []).map((m, k) => m.texture === i ? 'mat' + String(k).padStart(2, '0') : null).filter(Boolean);
+  if (t.uvr) { inspectUvr(i, t, users); return; }
+  const fmt = (t.format & 0xF) === 1 ? (S.cur.tin.parsed.platform === 4 ? 'CMPR (DXT1)' + (L.gxAlpha ? ' + alpha chain' : '') : '8-bit palette') : (S.cur.tin.parsed.platform === 4 ? 'RGBA8 (tiled)' : 'RGBA32');
+  $('insp').innerHTML = `<h2>${esc(t.name)}</h2><canvas class="preview" id="tp"></canvas>
+  <dl class="kv"><dt>Size</dt><dd>${t.width} × ${t.height}</dd><dt>Format</dt><dd>${fmt} (0x${t.format.toString(16)})</dd><dt>Mip levels</dt><dd>${L.mips}</dd>
+  <dt>Bank offset</dt><dd>0x${t.offset.toString(16)}, ${t.size} bytes</dd><dt>Used by</dt><dd>${users.join(', ') || 'no material'}</dd></dl>
+  <div class="row"><button class="btn" id="repl">Replace image</button><button class="btn" id="savePng">Save PNG</button></div>
+  <input type="file" id="replIn" accept="image/*" hidden>
+  <p>A replacement is scaled to ${t.width} × ${t.height} and re-encoded in the original format, mipmaps included, when you save the game files.</p>`;
+  paintCanvas($('tp'), t);
+  $('repl').onclick = () => $('replIn').click();
+  $('replIn').onchange = async e => {
+    const f = e.target.files[0]; if (!f) return;
+    const img = await createImageBitmap(f), cv = document.createElement('canvas'); cv.width = t.width; cv.height = t.height;
+    const cx = cv.getContext('2d'); cx.drawImage(img, 0, 0, t.width, t.height);
+    pushUndo({ type: 'tex', t, i, before: t.rgba, after: cx.getImageData(0, 0, t.width, t.height).data });
+    setTexture(i, S.undo[S.undo.length - 1].after); msg(`${t.name} replaced with ${f.name}.`);
+  };
+  $('savePng').onclick = async () => saveFile(t.name + '.png', await pngOf(t.rgba, t.width, t.height));
+}
+function inspectUvr(i, t, users) {
+  const I = t.info, pf = { 0: 'ABGR1555', 1: 'BGR565', 2: 'ABGR4444', 3: 'ABGR8888' }[I.pf] || I.pf;
+  $('insp').innerHTML = `<h2>${esc(t.name)}</h2><canvas class="preview" id="tp"></canvas>
+  <dl class="kv"><dt>Size</dt><dd>${t.width} × ${t.height}</dd><dt>Format</dt><dd>${I.bits}-bit palette, ${pf} colours${I.swz ? ', PSP swizzled' : ''}</dd>
+  <dt>Stored as</dt><dd>${t.copies.map(c => esc(c.path.split('/').slice(-3).join('/'))).join('<br>')}</dd><dt>Used by</dt><dd>${users.join(', ') || 'no material'}</dd></dl>
+  <div class="row"><button class="btn" id="repl">Replace image</button><button class="btn" id="savePng">Save PNG</button></div>
+  <input type="file" id="replIn" accept="image/*" hidden>
+  <p>A replacement is scaled to ${t.width} × ${t.height} and reduced to ${1 << I.bits} colours, then written into every copy in the pack when you save the game files.</p>`;
+  paintCanvas($('tp'), t);
+  $('repl').onclick = () => $('replIn').click();
+  $('replIn').onchange = async e => {
+    const f = e.target.files[0]; if (!f) return;
+    const img = await createImageBitmap(f), cv = document.createElement('canvas'); cv.width = t.width; cv.height = t.height;
+    const cx = cv.getContext('2d'); cx.drawImage(img, 0, 0, t.width, t.height);
+    pushUndo({ type: 'tex', t, i, before: t.rgba, after: cx.getImageData(0, 0, t.width, t.height).data });
+    setTexture(i, S.undo[S.undo.length - 1].after); msg(`${t.name} replaced with ${f.name}.`);
+  };
+  $('savePng').onclick = async () => saveFile(t.name + '.png', await pngOf(t.rgba, t.width, t.height));
+}
+function setTexture(i, rgba) {
+  const t = S.cur.scene.textures[i]; t.rgba = new Uint8ClampedArray(rgba); t.dirty = true; S.cur.gfxDirty = true;
+  texCache[i].dispose(); texCache[i] = makeTex(t); refreshMaterials(); renderTextures(); if (S.selTex === i) paintCanvas($('tp'), t);
+}
+
+// ------------------------------------------------------------ undo
+function record(mi) {
+  const m = S.cur.scene.meshes[mi];
+  pushUndo({ type: 'mesh', mi, before: { P: m.P.map(x => x.slice()), UV: m.UV.map(x => x.slice()), C: m.C.map(x => x.slice()), N: m.N.map(x => x.slice()) } });
+}
+function pushUndo(u) { S.undo.push(u); if (S.undo.length > 200) S.undo.shift(); S.redo = []; S.cur.dirty = true; updUndo(); }
+function updUndo() { $('undo').disabled = !S.undo.length; $('redo').disabled = !S.redo.length; }
+function swap(u) {
+  if (u.type === 'mesh') {
+    const m = S.cur.scene.meshes[u.mi], now = { P: m.P, UV: m.UV, C: m.C, N: m.N };
+    Object.assign(m, u.before); u.before = now; refreshMesh(u.mi);
+    if (S.selMesh === u.mi) (S.selVerts.length ? (placePivot(), inspectVerts()) : inspectMesh());
+  } else if (u.type === 'mat') { [u.before, u.after] = [u.after, u.before]; u.m.texture = u.after; refreshMaterials(); renderMaterials(); }
+  else if (u.type === 'tex') { [u.before, u.after] = [u.after, u.before]; setTexture(u.i, u.after); }
+}
+function doUndo() { const u = S.undo.pop(); if (!u) return; swap(u); S.redo.push(u); updUndo(); msg('Undone.'); }
+function doRedo() { const u = S.redo.pop(); if (!u) return; swap(u); S.undo.push(u); updUndo(); msg('Redone.'); }
+$('undo').onclick = doUndo; $('redo').onclick = doRedo;
+
+// ------------------------------------------------------------ picking & vertex mode
+function setMode(m) {
+  if (m === 'vert' && anim.clip >= 0) { anim.playing = false; $('play').textContent = 'Play'; setClip(-1); }
+  S.mode = m; $('mObj').setAttribute('aria-pressed', m === 'obj'); $('mVert').setAttribute('aria-pressed', m === 'vert');
+  S.selVerts = []; gizmo.detach();
+  if (m === 'vert') { showPoints(); $('hint').textContent = S.selMesh < 0 ? 'Pick an object first, then click its vertices.' : 'Click a vertex to edit it; Shift-click to add more.'; }
+  else { clearPoints(); $('hint').textContent = ''; if (S.selMesh >= 0) inspectMesh(); }
+}
+$('mObj').onclick = () => setMode('obj'); $('mVert').onclick = () => setMode('vert');
+function clearPoints() { for (const p of [points, selPoints]) if (p) { scene3.remove(p); p.geometry.dispose(); } points = selPoints = null; }
+function showPoints() {
+  clearPoints(); const o = objs[S.selMesh]; if (!o || S.mode !== 'vert') return;
+  const g = new THREE.BufferGeometry(); g.setAttribute('position', o.geometry.attributes.position.clone());
+  points = new THREE.Points(g, new THREE.PointsMaterial({ color: 0x6fe3f1, size: 7, sizeAttenuation: false, depthTest: false })); points.renderOrder = 5; scene3.add(points);
+  const sg = new THREE.BufferGeometry(), arr = new Float32Array(S.selVerts.length * 3);
+  S.selVerts.forEach((v, k) => arr.set(o.geometry.attributes.position.array.subarray(v * 3, v * 3 + 3), k * 3));
+  sg.setAttribute('position', new THREE.BufferAttribute(arr, 3));
+  selPoints = new THREE.Points(sg, new THREE.PointsMaterial({ color: 0xffc14d, size: 11, sizeAttenuation: false, depthTest: false })); selPoints.renderOrder = 6; scene3.add(selPoints);
+}
+const ray = new THREE.Raycaster();
+let downAt = null;
+canvas.addEventListener('pointerdown', e => { downAt = [e.clientX, e.clientY]; });
+canvas.addEventListener('pointerup', e => {
+  if (!downAt || Math.hypot(e.clientX - downAt[0], e.clientY - downAt[1]) > 4 || gizmo.dragging || !S.cur) return;
+  const r = canvas.getBoundingClientRect(), nd = new THREE.Vector2((e.clientX - r.left) / r.width * 2 - 1, -(e.clientY - r.top) / r.height * 2 + 1);
+  if (S.mode === 'vert' && S.selMesh >= 0) {
+    const pa = objs[S.selMesh].geometry.attributes.position, v = new THREE.Vector3(); let best = -1, bd = 14;
+    for (let i = 0; i < pa.count; i++) {
+      v.fromBufferAttribute(pa, i).project(camera);
+      const d = Math.hypot((v.x - nd.x) / 2 * r.width, (v.y - nd.y) / 2 * r.height);
+      if (v.z < 1 && d < bd) { bd = d; best = i; }
+    }
+    if (best < 0) { if (!e.shiftKey) { S.selVerts = []; gizmo.detach(); showPoints(); inspectMesh(); } return; }
+    const m = S.cur.scene.meshes[S.selMesh], key = m.P[best].join(',');
+    const twins = m.P.map((p, i) => p.join(',') === key ? i : -1).filter(i => i >= 0);   // coincident copies move together
+    if (e.shiftKey) { const on = S.selVerts.includes(best); S.selVerts = on ? S.selVerts.filter(x => !twins.includes(x)) : [...new Set([...S.selVerts, ...twins])]; }
+    else S.selVerts = twins;
+    showPoints(); placePivot(); inspectVerts(); return;
+  }
+  ray.setFromCamera(nd, camera);
+  const hit = ray.intersectObjects(objs.filter(o => o.visible), false)[0];
+  if (hit) selectMesh(hit.object.userData.i);
+});
+function placePivot() {
+  if (!S.selVerts.length) { gizmo.detach(); return; }
+  const o = objs[S.selMesh], pa = o.geometry.attributes.position, c = new THREE.Vector3(), v = new THREE.Vector3();
+  S.selVerts.forEach(i => c.add(v.fromBufferAttribute(pa, i))); c.divideScalar(S.selVerts.length);
+  pivot.position.copy(c); gizmo.attach(pivot);
+}
+let gizmoStart = null;
+function beginGizmo() { if (S.selVerts.length) { record(S.selMesh); const m = S.cur.scene.meshes[S.selMesh]; gizmoStart = { at: pivot.position.clone(), P: S.selVerts.map(i => m.P[i].slice()) }; } }
+function endGizmo() { gizmoStart = null; if (S.selVerts.length) inspectVerts(); }
+function onGizmo() {
+  if (!gizmoStart) return;
+  const m = S.cur.scene.meshes[S.selMesh], d = pivot.position.clone().sub(gizmoStart.at), s = m.scale;
+  const c = conv(m);
+  const rnd = m.skin ? (v => v) : Math.round;
+  S.selVerts.forEach((i, k) => { const p = gizmoStart.P[k]; m.P[i] = [rnd(p[0] + d.x / s * c[0]), rnd(p[1] + d.y / s * c[1]), rnd(p[2] + d.z / s * c[2])]; });
+  refreshMesh(S.selMesh);
+}
+
+
+// ------------------------------------------------------------ animation playback
+let skelLines = null;
+const skinned = () => S.cur ? S.cur.scene.meshes.map((m, i) => [m, i]).filter(([m]) => m.skin && m.skin.bindWorld) : [];
+function setupAnim() {
+  const sk = skinned(); anim.clip = -1; anim.frame = 0; anim.playing = false; $('play').textContent = 'Play';
+  const clips = sk.length ? sk[0][0].skin.clips : [];
+  $('animBar').hidden = !clips.length; $('tSkelWrap').hidden = !sk.length;
+  if (!sk.length) { clearSkel(); return; }
+  $('clipSel').innerHTML = '<option value="-1">Bind pose (editable)</option>' + clips.map((c, i) => `<option value="${i}">${esc(c.name)} · ${c.frames} f</option>`).join('');
+  $('scrub').max = 0; $('scrub').value = 0; updFrameLbl(); drawSkel();
+  for (const [m] of sk) m._nl = m.N.map((n, v) => K.SK.rotT(m.skin.bindWorld[m.skin.sv ? m.skin.sv[v][2] : m.skin.weights[v][0][0]], n || [0, 1, 0]));
+}
+function curFrames() { const sk = skinned(); return anim.clip < 0 || !sk.length ? 0 : sk[0][0].skin.clips[anim.clip].frames; }
+function updFrameLbl() { const n = curFrames(); $('frameLbl').textContent = anim.clip < 0 ? 'bind' : `${Math.floor(anim.frame)} / ${n - 1}`; }
+function bonesWorld(m) {
+  if (anim.clip < 0) return m.skin.bindWorld;
+  const name = skinned()[0][0].skin.clips[anim.clip].name, clip = m.skin.clips.find(c => c.name === name);
+  return K.SK.world(m.skin, K.SK.clipLocal(m.skin, clip, anim.frame));
+}
+function applyPose() {
+  for (const [m, i] of skinned()) {
+    if (anim.clip < 0) { refreshMesh(i); continue; }
+    const W = bonesWorld(m), g = objs[i].geometry, s = m.scale, c = conv(m), pos = g.attributes.position.array, nrm = g.attributes.normal.array;
+    m.skin.sv.forEach((v, k) => {
+      const p = K.SK.skinPoint(W, v), n = K.SK.rot(W[v[2]], m._nl[k]);
+      pos[k * 3] = p[0] * s * c[0]; pos[k * 3 + 1] = p[1] * s * c[1]; pos[k * 3 + 2] = p[2] * s * c[2];
+      nrm[k * 3] = n[0] * c[0]; nrm[k * 3 + 1] = n[1] * c[1]; nrm[k * 3 + 2] = n[2] * c[2];
+    });
+    g.attributes.position.needsUpdate = true; g.attributes.normal.needsUpdate = true; g.computeBoundingSphere();
+  }
+  normalHelpers.forEach(h => h.update()); drawSkel(); updFrameLbl();
+}
+function clearSkel() { if (skelLines) { scene3.remove(skelLines); skelLines.geometry.dispose(); skelLines = null; } }
+function drawSkel() {
+  clearSkel(); if (!$('tSkel').checked) return;
+  const pts = [];
+  for (const [m] of skinned()) {
+    if (m.hidden) continue;
+    const W = bonesWorld(m), s = m.scale, c = conv(m), at = b => [W[b][3] * s * c[0], W[b][7] * s * c[1], W[b][11] * s * c[2]];
+    m.skin.parents.forEach((p, b) => { if (p >= 0) pts.push(...at(p), ...at(b)); });
+  }
+  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
+  skelLines = new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color: 0xffc14d, depthTest: false })); skelLines.renderOrder = 9; scene3.add(skelLines);
+}
+function setClip(i) {
+  anim.clip = i; anim.frame = 0; $('clipSel').value = String(i);
+  $('scrub').max = Math.max(0, curFrames() - 1); $('scrub').value = 0;
+  if (i >= 0 && S.mode === 'vert') setMode('obj');
+  applyPose(); msg(i < 0 ? 'Showing the bind pose. Vertex edits apply here.' : `Clip ${skinned()[0][0].skin.clips[i].name}, ${curFrames()} frames at 30 fps.`);
+}
+$('clipSel').onchange = () => setClip(+$('clipSel').value);
+$('scrub').oninput = () => { anim.frame = +$('scrub').value; anim.playing = false; $('play').textContent = 'Play'; applyPose(); };
+$('play').onclick = () => {
+  if (anim.clip < 0) setClip(0);
+  anim.playing = !anim.playing; anim.last = performance.now(); $('play').textContent = anim.playing ? 'Pause' : 'Play';
+};
+$('tSkel').onchange = drawSkel;
+function tickAnim(now) {
+  if (!anim.playing || anim.clip < 0) return;
+  const n = curFrames(); anim.frame += (now - anim.last) / 1000 * 30 * +$('speed').value; anim.last = now;
+  if (anim.frame > n - 1) { if ($('loop').checked) anim.frame %= Math.max(1, n - 1); else { anim.frame = n - 1; anim.playing = false; $('play').textContent = 'Play'; } }
+  $('scrub').value = Math.floor(anim.frame); applyPose();
+}
+
+// ------------------------------------------------------------ toggles
+$('tTex').onchange = $('tCol').onchange = $('tWire').onchange = $('tCull').onchange = () => S.cur && refreshMaterials();
+$('tNrm').onchange = () => S.cur && refreshHelpers();
+$('tGrid').onchange = () => { grid.visible = $('tGrid').checked; };
+$('frameBtn').onclick = () => frameAll();
+addEventListener('keydown', e => {
+  if (e.target.matches('input,select,textarea')) return;
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); e.shiftKey ? doRedo() : doUndo(); }
+  else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') { e.preventDefault(); doRedo(); }
+  else if (e.key === 'f') frameAll();
+  else if (e.key === 'c') frameAll('char');
+  else if (e.key === ' ' && !$('animBar').hidden) { e.preventDefault(); $('play').click(); }
+  else if (e.key === 'Escape') { S.selVerts = []; gizmo.detach(); showPoints(); }
+});
+
+// ------------------------------------------------------------ open / drop
+$('open').onclick = $('open2').onclick = () => $('fileIn').click();
+$('fileIn').onchange = e => { readFiles([...e.target.files]); e.target.value = ''; };
+addEventListener('dragover', e => { e.preventDefault(); frame.classList.add('drag'); });
+addEventListener('dragleave', e => { if (!e.relatedTarget) frame.classList.remove('drag'); });
+addEventListener('drop', e => { e.preventDefault(); frame.classList.remove('drag'); readFiles([...e.dataTransfer.files]); });
+
+// ------------------------------------------------------------ saving
+const OK_EXT = /\.(gif|png|jpe?g|webp|txt|json|md|zip|html|svg|pdf|csv)$/i;
+let dl = null; try { claude.use('downloads').then(d => { dl = d; }).catch(() => {}); } catch (e) { }
+async function saveFile(name, data) {
+  if (dl) {
+    let fn = name, body = data;
+    if (!OK_EXT.test(name)) { fn = name + '.zip'; body = X.zip([[name, data]]); }
+    try { await dl.save({ filename: fn, data: new Blob([body]) }); msg('Saved ' + fn + '.'); }
+    catch (err) { msg(err && err.code === 'declined' ? 'Save cancelled.' : 'Could not save ' + fn + (err && err.message ? ': ' + err.message : '.')); }
+    return;
+  }
+  const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([data])); a.download = name;
+  document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 2000); msg('Saved ' + name + '.');
+}
+function pngOf(rgba, w, h) {
+  const cv = document.createElement('canvas'); cv.width = w; cv.height = h;
+  cv.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(rgba), w, h), 0, 0);
+  return new Promise(r => cv.toBlob(b => b.arrayBuffer().then(a => r(new Uint8Array(a))), 'image/png'));
+}
+$('save').onclick = async () => {
+  const L = S.cur; if (!L) return; msg('Encoding game files…'); await new Promise(r => setTimeout(r, 20));
+  const out = [];
+  try {
+    if (L.fmdx) out.push(...K.NJ.write(L.level.parsed));
+    else if (L.level) out.push([L.level.name, K.writeLevel(L.level.parsed)]);
+    if (L.tin) out.push([L.tin.name, K.writeTin(L.tin.parsed)]);
+    if (L.gfx && L.gfx.parsed) out.push([L.gfx.name, K.writeGfx(L.gfx.parsed, L.tin.parsed)]);
+  } catch (err) { msg('Could not encode: ' + err.message); return; }
+  await saveFile(L.scene.name + '_edited.zip', X.zip(out));
+};
+const menu = $('exportMenu');
+$('exportBtn').onclick = () => { const o = !menu.classList.contains('open'); menu.classList.toggle('open', o); $('exportBtn').setAttribute('aria-expanded', o); };
+addEventListener('click', e => { if (!e.target.closest('.menu')) { menu.classList.remove('open'); $('exportBtn').setAttribute('aria-expanded', false); } });
+menu.addEventListener('click', async e => {
+  const b = e.target.closest('button[data-f]'); if (!b || !S.cur) return; menu.classList.remove('open');
+  const f = b.dataset.f; msg('Exporting ' + f.toUpperCase() + '…');
+  try {
+    S.cur.scene.cull = $('tCull').checked;          // exports follow the back-face culling toggle
+    const files = await X.exportScene(S.cur.scene, f, pngOf);
+    if (files.length === 1) await saveFile(files[0][0], files[0][1]);
+    else await saveFile(`${S.cur.scene.name}_${f}.zip`, X.zip(files));
+  } catch (err) { msg('Export failed: ' + err.message); }
+});
+window.__codek = S;
+window.__codek3 = { camera, objs: () => objs, canvas };
+}
+</script>
+</body>
+</html>

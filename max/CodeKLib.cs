@@ -268,6 +268,409 @@ namespace CodeK
         }
     }
 
+
+    // ------------------------------------------------------------------ export from the game data (glTF / GLB / SMD)
+    // Works on the Scene of an import (Max space, Z up, scaled by unitScale) and writes what the Model Editor and
+    // the Python tools write: glTF / GLB in Y-up metres (x, z, -y) with skins and one animation per clip name;
+    // SMD in Source's Z-up centimetres (Max axes) with a reference file and one file per clip of the main rig.
+    public static class Exporter
+    {
+        static string Esc(string s)
+        {
+            StringBuilder b = new StringBuilder("\"");
+            foreach (char c in s ?? "") { if (c == '"' || c == '\\') b.Append('\\').Append(c); else if (c < 32) b.Append("\\u").Append(((int)c).ToString("x4")); else b.Append(c); }
+            return b.Append('"').ToString();
+        }
+        static string F(double v) { return double.IsNaN(v) || double.IsInfinity(v) ? "0" : v.ToString("R", System.Globalization.CultureInfo.InvariantCulture); }
+        static string FA(IEnumerable<double> a) { List<string> l = new List<string>(); foreach (double v in a) l.Add(F(v)); return "[" + string.Join(",", l.ToArray()) + "]"; }
+        public static string ClipName(string n) { return System.Text.RegularExpressions.Regex.Replace(n ?? "", @"\.A?N?I?$", "", System.Text.RegularExpressions.RegexOptions.IgnoreCase); }
+        public static string SafeFile(string n) { foreach (char c in Path.GetInvalidFileNameChars()) n = n.Replace(c, '_'); return n; }
+
+        // Max bones are built with local X = game X, Y = -game Z, Z = game Y (see Factory.MaxMatrix); undo that so the
+        // exported bone axes are the game's, as in the Model Editor and Python exports. Component k of game axis c.
+        static double GameAxis(float[] r, int o, int c, int k) { return c == 0 ? r[o + k] : c == 1 ? r[o + 6 + k] : -r[o + 3 + k]; }
+        // Max matrix3 rows (x axis, y axis, z axis, position) -> 4x4 column-vector matrix in glTF space (metres)
+        static double[] ToGl(float[] r, int o, double unitScale)
+        {
+            // C: max (x, y, z) -> gl (x, z, -y); G = C * M * C^T; columns of M are the Max rows
+            double[,] M = new double[3, 3];
+            for (int c = 0; c < 3; c++) for (int k = 0; k < 3; k++) M[k, c] = GameAxis(r, o, c, k);
+            int[] map = { 0, 2, 1 }; double[] sg = { 1, 1, -1 };   // gl axis i = sg[i] * max axis map[i]
+            double[] G = new double[16];
+            for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) G[i * 4 + j] = sg[i] * sg[j] * M[map[i], map[j]];
+            double[] t = { r[o + 9], r[o + 10], r[o + 11] };
+            for (int i = 0; i < 3; i++) G[i * 4 + 3] = sg[i] * t[map[i]] / unitScale;
+            G[15] = 1; return G;
+        }
+        static double[] Mul(double[] A, double[] B) { double[] C = new double[16]; for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) { double s = 0; for (int k = 0; k < 4; k++) s += A[i * 4 + k] * B[k * 4 + j]; C[i * 4 + j] = s; } return C; }
+        static double[] Inv(double[] M)   // rigid (orthonormal 3x3 + translation)
+        {
+            double[] R = new double[16];
+            for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) R[i * 4 + j] = M[j * 4 + i];
+            for (int i = 0; i < 3; i++) R[i * 4 + 3] = -(R[i * 4] * M[3] + R[i * 4 + 1] * M[7] + R[i * 4 + 2] * M[11]);
+            R[15] = 1; return R;
+        }
+        static double[] Quat(double[] M)
+        {
+            double m00 = M[0], m11 = M[5], m22 = M[10], tr = m00 + m11 + m22, x, y, z, w;
+            if (tr > 0) { double s = Math.Sqrt(tr + 1) * 2; w = 0.25 * s; x = (M[9] - M[6]) / s; y = (M[2] - M[8]) / s; z = (M[4] - M[1]) / s; }
+            else if (m00 > m11 && m00 > m22) { double s = Math.Sqrt(1 + m00 - m11 - m22) * 2; w = (M[9] - M[6]) / s; x = 0.25 * s; y = (M[1] + M[4]) / s; z = (M[2] + M[8]) / s; }
+            else if (m11 > m22) { double s = Math.Sqrt(1 + m11 - m00 - m22) * 2; w = (M[2] - M[8]) / s; x = (M[1] + M[4]) / s; y = 0.25 * s; z = (M[6] + M[9]) / s; }
+            else { double s = Math.Sqrt(1 + m22 - m00 - m11) * 2; w = (M[4] - M[1]) / s; x = (M[2] + M[8]) / s; y = (M[6] + M[9]) / s; z = 0.25 * s; }
+            double l = Math.Sqrt(x * x + y * y + z * z + w * w); return new double[] { x / l, y / l, z / l, w / l };
+        }
+
+        class Rig { public int Mesh; public int[] Parents; public string[] Names; public double[][] Bind; public int NodeBase; public int Skin; }
+        class Mat { public int Id; public string Name; public int Tex; public bool Single; }
+
+        static Rig RigOf(Scene sc, int mi, Dictionary<int, Rig> rigs, double unitScale)
+        {
+            int owner = sc.Meshes[mi].ShareSkinOf >= 0 ? sc.Meshes[mi].ShareSkinOf : mi;
+            MeshData md = sc.Meshes[owner];
+            if (md.BoneCount == 0) return null;
+            Rig r;
+            if (rigs.TryGetValue(owner, out r)) return r;
+            r = new Rig(); r.Mesh = owner; r.Parents = md.BoneParents; r.Names = md.BoneNames; r.Bind = new double[md.BoneCount][];
+            for (int b = 0; b < md.BoneCount; b++) r.Bind[b] = ToGl(md.BoneBind, b * 12, unitScale);
+            rigs[owner] = r; return r;
+        }
+        static double[] Local(Rig r, double[][] W, int b) { return r.Parents[b] < 0 ? W[b] : Mul(Inv(W[r.Parents[b]]), W[b]); }
+        static double[][] Pose(Scene sc, Rig r, int clip, int frame, double unitScale)
+        {
+            float[] p = sc.ClipPose(r.Mesh, clip, frame);
+            double[][] W = new double[r.Names.Length][];
+            for (int b = 0; b < W.Length; b++) W[b] = ToGl(p, b * 12, unitScale);
+            return W;
+        }
+        // the alpha of a texture: 0 opaque, 1 cut-out, 2 soft (blended), from its PNG
+        static int AlphaKind(TexData t)
+        {
+            if (t == null || !t.HasAlpha || string.IsNullOrEmpty(t.Path) || !File.Exists(t.Path)) return 0;
+            try
+            {
+                using (System.Drawing.Bitmap bm = new System.Drawing.Bitmap(t.Path))
+                {
+                    int soft = 0, low = 0, n = bm.Width * bm.Height;
+                    for (int y = 0; y < bm.Height; y++) for (int x = 0; x < bm.Width; x++) { int a = bm.GetPixel(x, y).A; if (a > 16 && a < 240) soft++; if (a < 128) low++; }
+                    return soft > n * 0.05 ? 2 : low > 0 ? 1 : 0;
+                }
+            }
+            catch (Exception) { return 1; }
+        }
+
+        // ---- glTF 2.0 / GLB
+        public static string WriteGltf(Scene sc, int[] meshIdx, string path, bool binary, double unitScale, bool cull)
+        {
+            string folder = Path.GetDirectoryName(Path.GetFullPath(path)), stem = Path.GetFileNameWithoutExtension(path);
+            MemoryStream buf = new MemoryStream(); BinaryWriter bw = new BinaryWriter(buf);
+            List<string> views = new List<string>(), accs = new List<string>();
+            Func<byte[], int, int> addView = (data, target) =>
+            {
+                while (buf.Length % 4 != 0) bw.Write((byte)0);
+                views.Add("{\"buffer\":0,\"byteOffset\":" + buf.Length + ",\"byteLength\":" + data.Length + (target > 0 ? ",\"target\":" + target : "") + "}");
+                bw.Write(data); return views.Count - 1;
+            };
+            Func<int, int, int, string, string, int> addAcc = (view, ctype, count, type, extra) =>
+            { accs.Add("{\"bufferView\":" + view + ",\"componentType\":" + ctype + ",\"count\":" + count + ",\"type\":\"" + type + "\"" + extra + "}"); return accs.Count - 1; };
+            Func<float[], byte[]> fl = a => { byte[] o = new byte[a.Length * 4]; Buffer.BlockCopy(a, 0, o, 0, o.Length); return o; };
+
+            // materials / textures actually used
+            List<Mat> mats = new List<Mat>(); Dictionary<int, int> matIndex = new Dictionary<int, int>(); List<int> texUsed = new List<int>();
+            foreach (int mi in meshIdx) foreach (int id in sc.Meshes[mi].FaceMats)
+                    if (!matIndex.ContainsKey(id))
+                    {
+                        Mat m = new Mat(); m.Id = id; m.Name = "mat" + id.ToString("00");
+                        m.Tex = id >= 0 && id < sc.MaterialTexture.Length ? sc.MaterialTexture[id] : -1;
+                        if (m.Tex >= sc.Textures.Length || (m.Tex >= 0 && (sc.Textures[m.Tex] == null || string.IsNullOrEmpty(sc.Textures[m.Tex].Path) || !File.Exists(sc.Textures[m.Tex].Path)))) m.Tex = -1;
+                        m.Single = id >= 0 && id < sc.MaterialSingle.Length && sc.MaterialSingle[id];
+                        matIndex[id] = mats.Count; mats.Add(m);
+                        if (m.Tex >= 0 && !texUsed.Contains(m.Tex)) texUsed.Add(m.Tex);
+                    }
+            List<string> images = new List<string>(), textures = new List<string>(), materials = new List<string>();
+            Dictionary<int, int> texIndex = new Dictionary<int, int>();
+            foreach (int ti in texUsed)
+            {
+                TexData t = sc.Textures[ti]; string nm = "tex" + ti.ToString("00");
+                byte[] png = File.ReadAllBytes(t.Path);
+                if (binary) images.Add("{\"name\":" + Esc(nm) + ",\"mimeType\":\"image/png\",\"bufferView\":" + addView(png, 0) + "}");
+                else
+                {
+                    Directory.CreateDirectory(Path.Combine(folder, "textures"));
+                    File.WriteAllBytes(Path.Combine(folder, "textures", nm + ".png"), png);
+                    images.Add("{\"name\":" + Esc(nm) + ",\"uri\":" + Esc("textures/" + nm + ".png") + "}");
+                }
+                texIndex[ti] = textures.Count; textures.Add("{\"sampler\":0,\"source\":" + (images.Count - 1) + ",\"name\":" + Esc(nm) + "}");
+            }
+            foreach (Mat m in mats)
+            {
+                int ak = m.Tex >= 0 ? AlphaKind(sc.Textures[m.Tex]) : 0;
+                materials.Add("{\"name\":" + Esc(m.Name) + ",\"pbrMetallicRoughness\":{\"baseColorFactor\":[1,1,1,1],\"metallicFactor\":0,\"roughnessFactor\":1" +
+                    (m.Tex >= 0 ? ",\"baseColorTexture\":{\"index\":" + texIndex[m.Tex] + "}" : "") + "},\"doubleSided\":" + (!(cull || m.Single) ? "true" : "false") +
+                    (ak == 2 ? ",\"alphaMode\":\"BLEND\"" : ak == 1 ? ",\"alphaMode\":\"MASK\",\"alphaCutoff\":0.5" : ",\"alphaMode\":\"OPAQUE\"") + "}");
+            }
+            // nodes / meshes / skins
+            List<string> nodes = new List<string>(), meshes = new List<string>(), skins = new List<string>(); List<int> sceneNodes = new List<int>();
+            Dictionary<int, Rig> rigs = new Dictionary<int, Rig>();
+            Dictionary<string, List<string>> animSamplers = new Dictionary<string, List<string>>(), animChannels = new Dictionary<string, List<string>>();
+            List<string> animOrder = new List<string>();
+            Dictionary<int, List<int>> kids = new Dictionary<int, List<int>>();
+            List<string[]> nodeParts = new List<string[]>();   // name, rest; children appended at the end
+            foreach (int mi in meshIdx)
+            {
+                MeshData md = sc.Meshes[mi]; int n = md.VertexCount;
+                float[] P = new float[n * 3], N = new float[n * 3], T = new float[n * 2]; byte[] Cb = new byte[n * 4];
+                double[] mn = { double.MaxValue, double.MaxValue, double.MaxValue }, mx = { double.MinValue, double.MinValue, double.MinValue };
+                for (int v = 0; v < n; v++)
+                {
+                    double x = md.Positions[v * 3] / unitScale, y = md.Positions[v * 3 + 1] / unitScale, z = md.Positions[v * 3 + 2] / unitScale;
+                    P[v * 3] = (float)x; P[v * 3 + 1] = (float)z; P[v * 3 + 2] = (float)-y;
+                    for (int k = 0; k < 3; k++) { mn[k] = Math.Min(mn[k], P[v * 3 + k]); mx[k] = Math.Max(mx[k], P[v * 3 + k]); }
+                    float nx = md.Normals.Length > v * 3 + 2 ? md.Normals[v * 3] : 0, ny = md.Normals.Length > v * 3 + 2 ? md.Normals[v * 3 + 1] : 0, nz = md.Normals.Length > v * 3 + 2 ? md.Normals[v * 3 + 2] : 1;
+                    double l = Math.Sqrt(nx * nx + ny * ny + nz * nz); if (l < 1e-9) { nx = 0; ny = 0; nz = 1; l = 1; }
+                    N[v * 3] = (float)(nx / l); N[v * 3 + 1] = (float)(nz / l); N[v * 3 + 2] = (float)(-ny / l);
+                    T[v * 2] = md.UVs[v * 2]; T[v * 2 + 1] = 1 - md.UVs[v * 2 + 1];
+                    for (int k = 0; k < 3; k++) Cb[v * 4 + k] = (byte)Math.Max(0, Math.Min(255, md.Colors.Length > v * 4 + k ? md.Colors[v * 4 + k] : 255));
+                    Cb[v * 4 + 3] = 255;
+                }
+                int pa = addAcc(addView(fl(P), 34962), 5126, n, "VEC3", ",\"min\":" + FA(mn) + ",\"max\":" + FA(mx));
+                int na = addAcc(addView(fl(N), 34962), 5126, n, "VEC3", "");
+                int ta = addAcc(addView(fl(T), 34962), 5126, n, "VEC2", "");
+                int ca = addAcc(addView(Cb, 34962), 5121, n, "VEC4", ",\"normalized\":true");
+                Rig rig = RigOf(sc, mi, rigs, unitScale);
+                string skinAttr = "";
+                if (rig != null && md.VertBones.Length >= n)
+                {
+                    int wpv = md.WeightsPerVertex; ushort[] J = new ushort[n * 4]; float[] W = new float[n * 4];
+                    for (int v = 0; v < n; v++)
+                    {
+                        double tot = 0;
+                        for (int k = 0; k < wpv && k < 4; k++) if (md.VertBones[v * wpv + k] >= 0) tot += md.VertWeights[v * wpv + k];
+                        for (int k = 0; k < wpv && k < 4; k++)
+                        {
+                            int bb = md.VertBones[v * wpv + k];
+                            if (bb >= 0 && tot > 0) { J[v * 4 + k] = (ushort)bb; W[v * 4 + k] = (float)(md.VertWeights[v * wpv + k] / tot); }
+                        }
+                        if (tot <= 0) W[v * 4] = 1;
+                    }
+                    byte[] jb = new byte[J.Length * 2]; Buffer.BlockCopy(J, 0, jb, 0, jb.Length);
+                    int ja = addAcc(addView(jb, 34962), 5123, n, "VEC4", ""), wa = addAcc(addView(fl(W), 34962), 5126, n, "VEC4", "");
+                    skinAttr = ",\"JOINTS_0\":" + ja + ",\"WEIGHTS_0\":" + wa;
+                }
+                // one primitive per material
+                Dictionary<int, List<int>> byMat = new Dictionary<int, List<int>>(); List<int> order = new List<int>();
+                for (int f = 0; f < md.FaceCount; f++)
+                {
+                    int id = md.FaceMats[f]; List<int> l;
+                    if (!byMat.TryGetValue(id, out l)) { l = new List<int>(); byMat[id] = l; order.Add(id); }
+                    l.Add(md.Faces[f * 3]); l.Add(md.Faces[f * 3 + 1]); l.Add(md.Faces[f * 3 + 2]);
+                }
+                List<string> prims = new List<string>();
+                foreach (int id in order)
+                {
+                    int[] idx = byMat[id].ToArray(); byte[] ib = new byte[idx.Length * 4]; Buffer.BlockCopy(idx, 0, ib, 0, ib.Length);
+                    int ia = addAcc(addView(ib, 34963), 5125, idx.Length, "SCALAR", "");
+                    prims.Add("{\"attributes\":{\"POSITION\":" + pa + ",\"NORMAL\":" + na + ",\"TEXCOORD_0\":" + ta + ",\"COLOR_0\":" + ca + skinAttr + "},\"indices\":" + ia + ",\"material\":" + matIndex[id] + "}");
+                }
+                meshes.Add("{\"name\":" + Esc(md.Name) + ",\"primitives\":[" + string.Join(",", prims.ToArray()) + "]}");
+                if (rig != null && skinAttr != "")
+                {
+                    if (!rigsWritten.Contains(rig))
+                    {
+                        rigsWritten.Add(rig);
+                        rig.NodeBase = nodeParts.Count;
+                        int nb = rig.Names.Length;
+                        for (int b = 0; b < nb; b++)
+                        {
+                            double[] L = Local(rig, rig.Bind, b); double[] q = Quat(L);
+                            nodeParts.Add(new string[] { "{\"name\":" + Esc(rig.Names[b]) + ",\"translation\":" + FA(new double[] { L[3], L[7], L[11] }) + ",\"rotation\":" + FA(q), "" });
+                        }
+                        for (int b = 0; b < nb; b++)
+                            if (rig.Parents[b] >= 0) { List<int> k; if (!kids.TryGetValue(rig.NodeBase + rig.Parents[b], out k)) { k = new List<int>(); kids[rig.NodeBase + rig.Parents[b]] = k; } k.Add(rig.NodeBase + b); }
+                            else sceneNodes.Add(rig.NodeBase + b);
+                        float[] ibm = new float[nb * 16];
+                        for (int b = 0; b < nb; b++) { double[] I = Inv(rig.Bind[b]); for (int c = 0; c < 4; c++) for (int r = 0; r < 4; r++) ibm[b * 16 + c * 4 + r] = (float)I[r * 4 + c]; }
+                        int root = -1; for (int b = 0; b < nb; b++) if (rig.Parents[b] < 0) { root = rig.NodeBase + b; break; }
+                        List<string> joints = new List<string>(); for (int b = 0; b < nb; b++) joints.Add((rig.NodeBase + b).ToString());
+                        rig.Skin = skins.Count;
+                        skins.Add("{\"name\":" + Esc(md.Name + "_skin") + ",\"joints\":[" + string.Join(",", joints.ToArray()) + "],\"skeleton\":" + root + ",\"inverseBindMatrices\":" + addAcc(addView(fl(ibm), 0), 5126, nb, "MAT4", "") + "}");
+                        // animations: one per clip name (rigs share an animation when their clips have the same name)
+                        MeshData owner = sc.Meshes[rig.Mesh];
+                        for (int c = 0; c < owner.ClipNames.Length; c++)
+                        {
+                            string an = ClipName(owner.ClipNames[c]); int nf = Math.Max(1, owner.ClipFrames[c]);
+                            if (!animSamplers.ContainsKey(an)) { animSamplers[an] = new List<string>(); animChannels[an] = new List<string>(); animOrder.Add(an); }
+                            float[] times = new float[nf]; for (int f = 0; f < nf; f++) times[f] = f / 30f;
+                            int tacc = addAcc(addView(fl(times), 0), 5126, nf, "SCALAR", ",\"min\":[0],\"max\":[" + F(times[nf - 1]) + "]");
+                            float[][] tr = new float[nb][], rt = new float[nb][];
+                            for (int b = 0; b < nb; b++) { tr[b] = new float[nf * 3]; rt[b] = new float[nf * 4]; }
+                            for (int f = 0; f < nf; f++)
+                            {
+                                double[][] Wp = Pose(sc, rig, c, f, unitScale);
+                                for (int b = 0; b < nb; b++)
+                                {
+                                    double[] L = Local(rig, Wp, b); double[] q = Quat(L);
+                                    if (f > 0) { double d = 0; for (int k = 0; k < 4; k++) d += q[k] * rt[b][(f - 1) * 4 + k]; if (d < 0) for (int k = 0; k < 4; k++) q[k] = -q[k]; }
+                                    tr[b][f * 3] = (float)L[3]; tr[b][f * 3 + 1] = (float)L[7]; tr[b][f * 3 + 2] = (float)L[11];
+                                    for (int k = 0; k < 4; k++) rt[b][f * 4 + k] = (float)q[k];
+                                }
+                            }
+                            for (int b = 0; b < nb; b++)
+                            {
+                                int o1 = addAcc(addView(fl(tr[b]), 0), 5126, nf, "VEC3", ""), o2 = addAcc(addView(fl(rt[b]), 0), 5126, nf, "VEC4", "");
+                                List<string> S = animSamplers[an], C = animChannels[an];
+                                S.Add("{\"input\":" + tacc + ",\"output\":" + o1 + ",\"interpolation\":\"LINEAR\"}");
+                                C.Add("{\"sampler\":" + (S.Count - 1) + ",\"target\":{\"node\":" + (rig.NodeBase + b) + ",\"path\":\"translation\"}}");
+                                S.Add("{\"input\":" + tacc + ",\"output\":" + o2 + ",\"interpolation\":\"LINEAR\"}");
+                                C.Add("{\"sampler\":" + (S.Count - 1) + ",\"target\":{\"node\":" + (rig.NodeBase + b) + ",\"path\":\"rotation\"}}");
+                            }
+                        }
+                    }
+                    nodeParts.Add(new string[] { "{\"name\":" + Esc(md.Name) + ",\"mesh\":" + (meshes.Count - 1) + ",\"skin\":" + rig.Skin, "" });
+                }
+                else nodeParts.Add(new string[] { "{\"name\":" + Esc(md.Name) + ",\"mesh\":" + (meshes.Count - 1), "" });
+                sceneNodes.Add(nodeParts.Count - 1);
+            }
+            for (int i = 0; i < nodeParts.Count; i++)
+            {
+                List<int> k; string ch = kids.TryGetValue(i, out k) ? ",\"children\":[" + string.Join(",", k.ConvertAll(x => x.ToString()).ToArray()) + "]" : "";
+                nodes.Add(nodeParts[i][0] + ch + "}");
+            }
+            rigsWritten.Clear();
+            StringBuilder js = new StringBuilder();
+            js.Append("{\"asset\":{\"version\":\"2.0\",\"generator\":\"Code K-On! 3ds Max importer\"},\"scene\":0,\"scenes\":[{\"name\":" + Esc(stem) + ",\"nodes\":[" + string.Join(",", sceneNodes.ConvertAll(x => x.ToString()).ToArray()) + "]}]");
+            js.Append(",\"nodes\":[" + string.Join(",", nodes.ToArray()) + "],\"meshes\":[" + string.Join(",", meshes.ToArray()) + "]");
+            if (materials.Count > 0) js.Append(",\"materials\":[" + string.Join(",", materials.ToArray()) + "]");
+            if (textures.Count > 0) js.Append(",\"textures\":[" + string.Join(",", textures.ToArray()) + "],\"images\":[" + string.Join(",", images.ToArray()) + "],\"samplers\":[{\"magFilter\":9729,\"minFilter\":9987,\"wrapS\":10497,\"wrapT\":10497}]");
+            if (skins.Count > 0) js.Append(",\"skins\":[" + string.Join(",", skins.ToArray()) + "]");
+            if (animOrder.Count > 0)
+            {
+                List<string> anims = new List<string>();
+                foreach (string an in animOrder) anims.Add("{\"name\":" + Esc(an) + ",\"samplers\":[" + string.Join(",", animSamplers[an].ToArray()) + "],\"channels\":[" + string.Join(",", animChannels[an].ToArray()) + "]}");
+                js.Append(",\"animations\":[" + string.Join(",", anims.ToArray()) + "]");
+            }
+            while (buf.Length % 4 != 0) bw.Write((byte)0);
+            js.Append(",\"bufferViews\":[" + string.Join(",", views.ToArray()) + "],\"accessors\":[" + string.Join(",", accs.ToArray()) + "]");
+            if (binary)
+            {
+                js.Append(",\"buffers\":[{\"byteLength\":" + buf.Length + "}]}");
+                byte[] j = Encoding.UTF8.GetBytes(js.ToString()); int pad = (4 - j.Length % 4) % 4;
+                using (BinaryWriter o = new BinaryWriter(File.Create(path)))
+                {
+                    o.Write(0x46546C67); o.Write(2); o.Write(12 + 8 + j.Length + pad + 8 + (int)buf.Length);
+                    o.Write(j.Length + pad); o.Write(0x4E4F534A); o.Write(j); for (int i = 0; i < pad; i++) o.Write((byte)0x20);
+                    o.Write((int)buf.Length); o.Write(0x004E4942); o.Write(buf.ToArray());
+                }
+            }
+            else
+            {
+                File.WriteAllBytes(Path.Combine(folder, stem + ".bin"), buf.ToArray());
+                js.Append(",\"buffers\":[{\"byteLength\":" + buf.Length + ",\"uri\":" + Esc(stem + ".bin") + "}]}");
+                File.WriteAllText(path, js.ToString());
+            }
+            return path;
+        }
+        static List<Rig> rigsWritten = new List<Rig>();
+
+        // ---- SMD (Source): reference + one file per clip of the main rig; Z-up centimetres
+        public static string WriteSmd(Scene sc, int[] meshIdx, string path, double unitScale)
+        {
+            System.Globalization.CultureInfo ci = System.Globalization.CultureInfo.InvariantCulture;
+            Func<double, string> f6 = v => v.ToString("0.000000", ci);
+            Dictionary<int, Rig> rigs = new Dictionary<int, Rig>(); List<Rig> order = new List<Rig>(); Dictionary<Rig, int> baseOf = new Dictionary<Rig, int>();
+            List<string> nodes = new List<string>(); nodes.Add("0 \"root\" -1");
+            foreach (int mi in meshIdx)
+            {
+                Rig r = RigOf(sc, mi, rigs, unitScale);
+                if (r == null || baseOf.ContainsKey(r)) continue;
+                baseOf[r] = nodes.Count; order.Add(r);
+                for (int b = 0; b < r.Names.Length; b++) nodes.Add((baseOf[r] + b) + " " + Esc(r.Names[b]) + " " + (r.Parents[b] >= 0 ? baseOf[r] + r.Parents[b] : 0));
+            }
+            // Max space is Source's Z-up: bone matrices straight from the Max rows, in cm
+            Func<float[], int, double[]> maxM = (rr, o) =>
+            {
+                double[] M = new double[16];
+                for (int c = 0; c < 3; c++) for (int k = 0; k < 3; k++) M[k * 4 + c] = GameAxis(rr, o, c, k);
+                for (int k = 0; k < 3; k++) M[k * 4 + 3] = rr[o + 9 + k] / unitScale * 100.0;
+                M[15] = 1; return M;
+            };
+            Func<int, double[], string> boneLine = (i, M) =>
+            {
+                double b = Math.Asin(Math.Max(-1, Math.Min(1, -M[8]))), a, c;
+                if (Math.Abs(M[8]) < 0.999999) { a = Math.Atan2(M[9], M[10]); c = Math.Atan2(M[4], M[0]); } else { a = Math.Atan2(-M[6], M[5]); c = 0; }
+                return i + " " + f6(M[3]) + " " + f6(M[7]) + " " + f6(M[11]) + " " + f6(a) + " " + f6(b) + " " + f6(c);
+            };
+            Func<Func<Rig, float[]>, List<string>> frame = getWorld =>
+            {
+                List<string> o = new List<string>(); o.Add("0 0 0 0 0 0 0");
+                foreach (Rig r in order)
+                {
+                    float[] wr = getWorld(r); double[][] W = new double[r.Names.Length][];
+                    for (int b = 0; b < W.Length; b++) W[b] = maxM(wr, b * 12);
+                    for (int b = 0; b < W.Length; b++) o.Add(boneLine(baseOf[r] + b, r.Parents[b] < 0 ? W[b] : Mul(Inv(W[r.Parents[b]]), W[b])));
+                }
+                return o;
+            };
+            List<string> head = new List<string>(); head.Add("version 1"); head.Add("nodes"); head.AddRange(nodes); head.Add("end");
+            List<string> L = new List<string>(head); L.Add("skeleton"); L.Add("time 0");
+            L.AddRange(frame(r => sc.Meshes[r.Mesh].BoneBind)); L.Add("end"); L.Add("triangles");
+            foreach (int mi in meshIdx)
+            {
+                MeshData md = sc.Meshes[mi]; Rig r = RigOf(sc, mi, rigs, unitScale); int wpv = md.WeightsPerVertex;
+                for (int f = 0; f < md.FaceCount; f++)
+                {
+                    int id = md.FaceMats[f], ti = id >= 0 && id < sc.MaterialTexture.Length ? sc.MaterialTexture[id] : -1;
+                    L.Add(ti >= 0 && ti < sc.Textures.Length ? "tex" + ti.ToString("00") + ".png" : "mat" + id.ToString("00"));
+                    for (int k = 0; k < 3; k++)
+                    {
+                        int v = md.Faces[f * 3 + k];
+                        StringBuilder sb = new StringBuilder("0");
+                        for (int a = 0; a < 3; a++) sb.Append(' ').Append(f6(md.Positions[v * 3 + a] / unitScale * 100.0));
+                        for (int a = 0; a < 3; a++) sb.Append(' ').Append(f6(md.Normals.Length > v * 3 + a ? md.Normals[v * 3 + a] : 0));
+                        sb.Append(' ').Append(f6(md.UVs[v * 2])).Append(' ').Append(f6(md.UVs[v * 2 + 1]));
+                        if (r != null && md.VertBones.Length > v * wpv)
+                        {
+                            List<string> links = new List<string>(); double tot = 0;
+                            for (int q = 0; q < wpv; q++) if (md.VertBones[v * wpv + q] >= 0) tot += md.VertWeights[v * wpv + q];
+                            for (int q = 0; q < wpv; q++) { int bb = md.VertBones[v * wpv + q]; if (bb >= 0 && md.VertWeights[v * wpv + q] > 0) links.Add((baseOf[r] + bb) + " " + f6(md.VertWeights[v * wpv + q] / tot)); }
+                            sb.Append(' ').Append(links.Count).Append(' ').Append(string.Join(" ", links.ToArray()));
+                        }
+                        L.Add(sb.ToString());
+                    }
+                }
+            }
+            L.Add("end");
+            File.WriteAllText(path, string.Join("\n", L.ToArray()) + "\n");
+            // animations: the clips of the rig with the most clips; other rigs play their matching clip
+            Rig main = null; foreach (Rig r in order) if (main == null || sc.Meshes[r.Mesh].ClipNames.Length > sc.Meshes[main.Mesh].ClipNames.Length) main = r;
+            int written = 0;
+            if (main != null)
+            {
+                MeshData mm = sc.Meshes[main.Mesh]; string stem = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(path)), Path.GetFileNameWithoutExtension(path));
+                HashSet<string> used = new HashSet<string>();
+                for (int c = 0; c < mm.ClipNames.Length; c++)
+                {
+                    string cn = SafeFile(ClipName(mm.ClipNames[c])), un = cn; int k = 1; while (used.Contains(un)) un = cn + "_" + (++k); used.Add(un);
+                    Dictionary<Rig, int> match = new Dictionary<Rig, int>();
+                    foreach (Rig r in order) match[r] = r == main ? c : MatchClip(sc.Meshes[r.Mesh], mm.ClipNames[c]);
+                    List<string> A = new List<string>(head); A.Add("skeleton");
+                    int nf = Math.Max(1, mm.ClipFrames[c]);
+                    for (int f = 0; f < nf; f++) { A.Add("time " + f); A.AddRange(frame(r => sc.ClipPose(r.Mesh, match[r], f))); }
+                    A.Add("end");
+                    File.WriteAllText(stem + "_" + un + ".smd", string.Join("\n", A.ToArray()) + "\n"); written++;
+                }
+            }
+            return path + (written > 0 ? " + " + written + " animation files" : "");
+        }
+        static int MatchClip(MeshData md, string name)
+        {
+            for (int c = 0; c < md.ClipNames.Length; c++) if (md.ClipNames[c] == name) return c;
+            string pre = md.Name + "_";
+            for (int c = 0; c < md.ClipNames.Length; c++)
+                if (md.ClipNames[c].StartsWith(pre) && name.EndsWith("_" + md.ClipNames[c].Substring(pre.Length))) return c;
+            return -1;
+        }
+    }
+
     public class Factory
     {
         public Scene Load(string level, string tin, string gfx, string texDir, double unitScale)
@@ -297,6 +700,9 @@ namespace CodeK
             }
             return rep;
         }
+        // export the imported models (mesh indices) from the game data; see Exporter
+        public string ExportGltf(Scene sc, int[] meshIdx, string path, bool binary, double unitScale, bool cull) { return Exporter.WriteGltf(sc, meshIdx, path, binary, unitScale, cull); }
+        public string ExportSmd(Scene sc, int[] meshIdx, string path, double unitScale) { return Exporter.WriteSmd(sc, meshIdx, path, unitScale); }
         public Scene LoadPacks(string[] paths, string texDir, double unitScale)
         {
             return new Scene(paths, texDir, unitScale);
