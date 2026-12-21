@@ -284,6 +284,12 @@ function activate(i) {
   const L = S.levels[i]; if (L.markers) $('tCol').checked = true;   // markers are coloured per zone / entity kind
   S.cur = L; S.undo = []; S.redo = []; S.selMesh = -1; S.selVerts = []; S.selTex = -1;
   if (L.gfx && L.tin && !L.gfx.parsed) L.gfx.parsed = K.parseGfx(L.gfx.bytes, L.tin.parsed);
+  if (L.gfx && L.gfx.parsed && L.tin && L.level && !L.fmdx && !L.markers && L.gfx.namedFor !== L.level) {
+    // the files carry no texture names: name each after what draws it (K.textureNames, codek/texnames.py)
+    const tn = K.textureNames(L.level.parsed, L.tin.parsed, L.level.name);
+    L.gfx.parsed.textures.forEach((t, i) => { if (tn[i]) t.name = tn[i]; });
+    L.gfx.namedFor = L.level;
+  }
   const tin = L.tin && L.tin.parsed, gfx = L.gfx && L.gfx.parsed;
   L.scene = {
     name: (L.level ? L.level.name : L.tin.name).replace(/\./g, '_'),

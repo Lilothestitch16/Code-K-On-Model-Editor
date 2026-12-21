@@ -46,6 +46,7 @@ namespace CodeK
         public int Mips;
         public string Path;
         public bool HasAlpha;
+        public string Name;          // recovered from what draws the texture (TexNamer); "texNN" without a level
     }
 
     // Bone names: the files carry none (a skeleton is offsets + parents). The characters were built on a 3ds Max
@@ -390,7 +391,7 @@ namespace CodeK
             Dictionary<int, int> texIndex = new Dictionary<int, int>();
             foreach (int ti in texUsed)
             {
-                TexData t = sc.Textures[ti]; string nm = "tex" + ti.ToString("00");
+                TexData t = sc.Textures[ti]; string nm = t.Name ?? ("tex" + ti.ToString("00"));
                 byte[] png = File.ReadAllBytes(t.Path);
                 if (binary) images.Add("{\"name\":" + Esc(nm) + ",\"mimeType\":\"image/png\",\"bufferView\":" + addView(png, 0) + "}");
                 else
@@ -619,7 +620,7 @@ namespace CodeK
                 for (int f = 0; f < md.FaceCount; f++)
                 {
                     int id = md.FaceMats[f], ti = id >= 0 && id < sc.MaterialTexture.Length ? sc.MaterialTexture[id] : -1;
-                    L.Add(ti >= 0 && ti < sc.Textures.Length ? "tex" + ti.ToString("00") + ".png" : "mat" + id.ToString("00"));
+                    L.Add(ti >= 0 && ti < sc.Textures.Length ? (sc.Textures[ti].Name ?? "tex" + ti.ToString("00")) + ".png" : "mat" + id.ToString("00"));
                     for (int k = 0; k < 3; k++)
                     {
                         int v = md.Faces[f * 3 + k];
@@ -871,6 +872,188 @@ namespace CodeK
         public static int Of(int[] t) { return t.Length > 4 ? t[4] : 0; }
     }
 
+
+    // Texture names: the files carry none (a tin texture record is format, size, width, offset; the material
+    // records' extra word is always 0). Each texture is named after what draws it: the object, the world group or
+    // the STAO scenery prototype (SONA names); a family name for several owners of one family (LAND_04 + LAND_07
+    // -> LAND); _frameN for flip-book frames; Head / Body / Hands (or the one bone) to tell one owner's textures
+    // apart; then _01, _02. Unused textures are unused_NN, empty slots empty_NN. Same rules as codek/texnames.py
+    // and the Model Editor (checked identical on every level).
+    static class TexNamer
+    {
+        static readonly Dictionary<string, Dictionary<int, string>> Scenery = new Dictionary<string, Dictionary<int, string>>
+        {
+            { "L1", new Dictionary<int, string> { {2,"BLOCK_01"},{3,"BLOCK_02"},{4,"FRELION_01"},{5,"FRELION_02"},{6,"KANKRELA"},{7,"KRABE_01"},{8,"KRABE_02"},{9,"MEGATANK_01"},
+                {10,"MEGATANK_02"},{11,"MEGATANK_03"},{12,"RAMPANT"},{13,"TARENTULE_01"},{14,"TARENTULE_02"},{15,"OBMS_TEST_OMBRE"} } },
+            { "L2", new Dictionary<int, string> { {12,"OBMS_DESERT_01"},{18,"OBMS_DESERT_02"},{19,"OBMS_REVETEMENT_ODD_A_frame0"},{20,"OBMS_REVETEMENT_ODD_A_frame1"},
+                {21,"OBMS_REVETEMENT_ODD_A_frame2"},{22,"OBMS_REVETEMENT_ODD_A_frame3"},{23,"OBMS_REVETEMENT_ODD_B_frame0"},{24,"OBMS_REVETEMENT_ODD_B_frame1"},
+                {25,"OBMS_REVETEMENT_ODD_B_frame2"},{26,"OBMS_REVETEMENT_ODD_B_frame3"},{27,"OBMS_DESERT_TREE"} } },
+            { "L14", new Dictionary<int, string> { {21,"OBMS_REVETEMENT_ODD_A_frame0"},{22,"OBMS_REVETEMENT_ODD_A_frame1"},{23,"OBMS_REVETEMENT_ODD_A_frame2"},{24,"OBMS_REVETEMENT_ODD_A_frame3"},
+                {25,"OBMS_REVETEMENT_ODD_B_frame0"},{26,"OBMS_REVETEMENT_ODD_B_frame1"},{27,"OBMS_REVETEMENT_ODD_B_frame2"},{28,"OBMS_REVETEMENT_ODD_B_frame3"} } },
+        };
+
+        // ordered counter: keys keep their first-use order (ties go to the earliest, as in Python's Counter)
+        class OC<K> { public List<K> Keys = new List<K>(); public Dictionary<K, double> V = new Dictionary<K, double>();
+            public void Add(K k, double n) { if (V.ContainsKey(k)) V[k] += n; else { Keys.Add(k); V[k] = n; } }
+            public double Sum() { double t = 0; foreach (K k in Keys) t += V[k]; return t; }
+            public K Top() { K best = Keys[0]; foreach (K k in Keys) if (V[k] > V[best]) best = k; return best; } }
+
+        // owner, anim id (-1 = not a flip-book), frame
+        struct Use { public string Owner; public int Anim, Frame;
+            public Use(string o, int a, int f) { Owner = o; Anim = a; Frame = f; }
+            public override int GetHashCode() { return (Owner ?? "").GetHashCode() ^ (Anim * 397) ^ (Frame * 31); }
+            public override bool Equals(object x) { Use u = (Use)x; return u.Owner == Owner && u.Anim == Anim && u.Frame == Frame; } }
+
+        static List<int[]> Frames(int[] aType, int[] aIndex, int[] matTex, int mat)
+        {
+            List<int[]> o = new List<int[]>();
+            if (mat < 0 || mat >= aType.Length) return o;
+            int n = aType[mat] <= 1 ? 1 : aType[mat];
+            for (int k = 0; k < n; k++) { int mi = aIndex[mat] + k; if (mi >= 0 && mi < matTex.Length) o.Add(new int[] { matTex[mi], n > 1 ? mat : -1, n > 1 ? k : -1 }); }
+            return o;
+        }
+        static string Family(string name)
+        {
+            List<string> w = new List<string>();
+            foreach (string x in name.Split('_')) { string y = x.TrimEnd('0', '1', '2', '3', '4', '5', '6', '7', '8', '9'); if (y.Length > 0) w.Add(y); }
+            return w.Count > 0 ? string.Join("_", w.ToArray()) : name;
+        }
+        static string Region(OC<string> C)
+        {
+            double tot = C.Sum(); if (tot == 0) tot = 1;
+            bool biped = false; foreach (string n in C.Keys) if (n.StartsWith("Bip01")) biped = true;
+            if (biped)
+            {
+                double head = 0, hand = 0;
+                foreach (string n in C.Keys)
+                {
+                    if (n.Contains("Head") || n.Contains("Neck") || n.Contains("Hair") || n.Contains("Pony")) head += C.V[n];
+                    if (n.Contains("Hand") || n.Contains("Finger")) hand += C.V[n];
+                }
+                return head / tot >= 0.6 ? "Head" : hand / tot >= 0.6 ? "Hands" : "Body";
+            }
+            string b = C.Top();
+            return C.V[b] / tot >= 0.9 && b != "Root" && b != "Body" ? b.Replace(" ", "") : null;
+        }
+
+        public static string[] Names(List<Gm> meshes, Func<Gm, string[]> boneNames, int[] aType, int[] aIndex, int[] matTex, uint[] texOff,
+                                     List<object[]> stao, int platform, string stem)
+        {
+            int ntex = texOff.Length;
+            HashSet<string> meshNames = new HashSet<string>(); foreach (Gm m in meshes) meshNames.Add(m.Name);
+            Dictionary<int, OC<Use>> use = new Dictionary<int, OC<Use>>();
+            Dictionary<string, OC<string>> bones = new Dictionary<string, OC<string>>();
+            foreach (Gm m in meshes)
+            {
+                if (m.Kind == "collision" || m.T.Count == 0) continue;
+                string[] bn = m.Sk != null && m.SkinV != null && m.SkinV.Count > 0 ? boneNames(m) : null;
+                List<object[]> ranges = m.Kind == "world" && m.GroupTris != null && m.GroupTris.Count > 0 ? m.GroupTris
+                    : new List<object[]> { new object[] { m.Kind == "world" ? "" : m.Name, 0, m.T.Count } };
+                foreach (object[] r in ranges)
+                {
+                    string g = (string)r[0], owner;
+                    if (m.Kind == "world") owner = g.Length > 0 && !System.Text.RegularExpressions.Regex.IsMatch(g, @"^\d*$") ? g : "World";
+                    else
+                    {
+                        System.Text.RegularExpressions.Match mm = System.Text.RegularExpressions.Regex.Match(m.Name, @"^(.*)_(\d+)$");
+                        owner = mm.Success && meshNames.Contains(mm.Groups[1].Value) ? mm.Groups[1].Value : m.Name;
+                    }
+                    for (int t = (int)r[1]; t < (int)r[2]; t++)
+                    {
+                        int[] tri = m.T[t];
+                        List<int[]> fr = Frames(aType, aIndex, matTex, tri[3]);
+                        foreach (int[] f in fr) { if (!use.ContainsKey(f[0])) use[f[0]] = new OC<Use>(); use[f[0]].Add(new Use(owner, f[1], f[2]), 1); }
+                        if (bn == null) continue;
+                        foreach (int[] f in fr)
+                        {
+                            string key = f[0] + "|" + owner; if (!bones.ContainsKey(key)) bones[key] = new OC<string>(); OC<string> C = bones[key];
+                            for (int j = 0; j < 3; j++)
+                            {
+                                if (tri[j] >= m.SkinV.Count) continue;
+                                int[] v = m.SkinV[tri[j]]; int b0 = v[6], b1 = v[7], w0 = v[8], w1 = v[9];
+                                if (b1 == 255 || w1 == 0) C.Add(bn[b0], 1.0);
+                                else { double tw = w0 + w1; if (tw == 0) tw = 1; C.Add(bn[b0], w0 / tw); C.Add(bn[b1], w1 / tw); }
+                            }
+                        }
+                    }
+                }
+            }
+            if (platform == 4 && stao != null)
+            {
+                Dictionary<int, OC<Use>> scen = new Dictionary<int, OC<Use>>(); List<int> order = new List<int>();
+                foreach (object[] sd in stao)
+                    foreach (int[] f in Frames(aType, aIndex, matTex, (int)sd[0]))
+                    { if (!scen.ContainsKey(f[0])) { scen[f[0]] = new OC<Use>(); order.Add(f[0]); } scen[f[0]].Add(new Use((string)sd[1], f[1], f[2]), (int)sd[2]); }
+                // scenery names only textures no object or world group draws, so every platform agrees
+                foreach (int ti in order)
+                {
+                    double su = use.ContainsKey(ti) ? use[ti].Sum() : 0;
+                    if (!use.ContainsKey(ti) || su < 0.05 * (su + scen[ti].Sum())) use[ti] = scen[ti];
+                }
+            }
+            Dictionary<int, string> table = platform != 4 && Scenery.ContainsKey(stem) ? Scenery[stem] : new Dictionary<int, string>();
+            string[] names = new string[ntex]; string[] dominant = new string[ntex];
+            for (int ti = 0; ti < ntex; ti++)
+            {
+                if (texOff[ti] == 0xFFFFFFFF) { names[ti] = "empty_" + ti.ToString("00"); continue; }
+                if (table.ContainsKey(ti)) { names[ti] = table[ti]; continue; }
+                if (!use.ContainsKey(ti)) { names[ti] = "unused_" + ti.ToString("00"); continue; }
+                OC<Use> u = use[ti];
+                OC<string> byOwner = new OC<string>(); foreach (Use k in u.Keys) byOwner.Add(k.Owner, u.V[k]);
+                double total = byOwner.Sum(); List<string> stray = new List<string>();
+                foreach (string o in byOwner.Keys) if (byOwner.V[o] < 0.02 * total) stray.Add(o);
+                if (stray.Count < byOwner.Keys.Count)        // a few stray triangles don't decide a name
+                {
+                    OC<string> b2 = new OC<string>(); foreach (string o in byOwner.Keys) if (!stray.Contains(o)) b2.Add(o, byOwner.V[o]); byOwner = b2;
+                    OC<Use> u2 = new OC<Use>(); foreach (Use k in u.Keys) if (byOwner.V.ContainsKey(k.Owner)) u2.Add(k, u.V[k]); u = u2;
+                }
+                List<string> owners = byOwner.Keys; HashSet<string> fams = new HashSet<string>(); foreach (string o in owners) fams.Add(Family(o));
+                string top = byOwner.Top();
+                List<string> common = new List<string>(); List<string[]> parts = new List<string[]>(); int minLen = int.MaxValue;
+                foreach (string o in owners) { string[] ps = o.Split('_'); parts.Add(ps); minLen = Math.Min(minLen, ps.Length); }
+                for (int i = 0; i < minLen; i++) { bool same = true; foreach (string[] ps in parts) if (ps[i] != parts[0][i]) same = false; if (same) common.Add(parts[0][i]); else break; }
+                bool allWorld = true; foreach (string o in owners) if (o != "World") allWorld = false;
+                string bse;
+                if (owners.Count > 1 && fams.Count == 1) { bse = null; foreach (string f in fams) bse = f; }
+                else if (owners.Count > 1 && common.Count >= 2 && !allWorld) bse = string.Join("_", common.ToArray());
+                else bse = top;
+                // mostly a flip-book frame for its main owner: its place in the first sequence it plays in
+                double fN = 0, sN = 0; int ma = int.MaxValue, mk = int.MaxValue;
+                foreach (Use k in u.Keys)
+                {
+                    if (k.Owner != top) continue;
+                    if (k.Anim < 0) { sN += u.V[k]; continue; }
+                    fN += u.V[k];
+                    if (k.Anim < ma || (k.Anim == ma && k.Frame < mk)) { ma = k.Anim; mk = k.Frame; }
+                }
+                if (ma != int.MaxValue && fN > sN) bse += "_frame" + mk;
+                names[ti] = bse; dominant[ti] = owners.Count == 1 ? top : null;
+            }
+            for (int pass = 0; pass < 2; pass++)
+            {
+                Dictionary<string, List<int>> groups = new Dictionary<string, List<int>>(); List<string> order = new List<string>();
+                for (int ti = 0; ti < ntex; ti++) { if (!groups.ContainsKey(names[ti])) { groups[names[ti]] = new List<int>(); order.Add(names[ti]); } groups[names[ti]].Add(ti); }
+                foreach (string n in order)
+                {
+                    List<int> tis = groups[n]; if (tis.Count < 2) continue;
+                    for (int j = 0; j < tis.Count; j++)
+                    {
+                        int ti = tis[j];
+                        if (pass == 0)
+                        {
+                            string o = dominant[ti]; string key = ti + "|" + o;
+                            string r = o != null && bones.ContainsKey(key) && bones[key].Keys.Count > 0 ? Region(bones[key]) : null;
+                            if (r != null) names[ti] = n + "_" + r;
+                        }
+                        else names[ti] = n + "_" + (j + 1).ToString("00");
+                    }
+                }
+            }
+            for (int ti = 0; ti < ntex; ti++) names[ti] = System.Text.RegularExpressions.Regex.Replace(names[ti], "[^A-Za-z0-9_]", "_");
+            return names;
+        }
+    }
+
     class Gm   // game-space mesh builder
     {
         public string Name, Kind, Source = "";
@@ -886,6 +1069,7 @@ namespace CodeK
         public List<int[]> SkinV = new List<int[]>();    // p1(3), p2(3), b0, b1, w0, w1
         public List<double[]> BindP;                     // bind-pose positions (game units)
         public List<Clip> Clips = new List<Clip>();
+        public List<object[]> GroupTris;                 // world: {group name, first triangle, end} per group
         public int Add(int[] p, double[] uv, int[] c, double[] n)
         {
             P.Add(p); UV.Add(uv); C.Add(c); N.Add(n); return P.Count - 1;
@@ -903,6 +1087,7 @@ namespace CodeK
         public string Log = "";
         // level chunks besides MWLD/DYNO (positions in LIGT/STAO are stored as read: their mapping onto the world is unresolved)
         public string[] SonaNames = new string[0];          // SONA: one name per STAO prototype
+        int staoStart = -1, staoEnd = -1;
         public int[] StaoCounts = new int[0];               // STAO: faces, vertices, colours, prototypes, instances
         public int[] LightRaw = new int[0];                 // LIGT: s32 x,y,z per light (raw)
         public int[] LightColors = new int[0];              // LIGT: r,g,b,a per light
@@ -1393,7 +1578,7 @@ namespace CodeK
                     if (tag == "MWLD") { meshes.Add(ParseMwld(start, end)); if (Collision != null) meshes.Add(Collision); }
                     else if (tag == "DYNO") meshes.AddRange(ParseDyno(start, end));
                     else if (tag == "SONA") ParseSona(start, end);
-                    else if (tag == "STAO" && start + 20 <= end) StaoCounts = new int[] { U32(start), U32(start + 4), U32(start + 8), U32(start + 12), U32(start + 16) };
+                    else if (tag == "STAO" && start + 20 <= end) { StaoCounts = new int[] { U32(start), U32(start + 4), U32(start + 8), U32(start + 12), U32(start + 16) }; staoStart = start; staoEnd = end; }
                     else if (tag == "VOX1" && start + 16 <= end) VoxHeader = new int[] { U32(start), U32(start + 4), U32(start + 8), U32(start + 12) };
                     else if (tag == "LIGT") ParseLigt(start, end);
                     else if (tag == "ENGD" && start + 12 <= end) EngdColor = new int[] { d[start + 8], d[start + 9], d[start + 10], d[start + 11] };
@@ -1412,6 +1597,24 @@ namespace CodeK
                 int[] matTex = new int[nmat];
                 int p = 0x20;
                 for (int k = 0; k < nmat; k++) { matTex[k] = u16(p); p += 8; }
+                int[] aType = new int[nanim], aIndex = new int[nanim]; uint[] texOff = new uint[ntex];
+                for (int k = 0; k < nanim; k++) { aType[k] = u16(p + k * 16); aIndex[k] = u16(p + k * 16 + 2); }
+                for (int k = 0; k < ntex; k++) texOff[k] = (uint)u32(p + nanim * 16 + k * 16 + 12);
+                string[] texNames = null;
+                if (meshes.Count > 0)
+                {
+                    try
+                    {
+                        string stem = System.IO.Path.GetFileNameWithoutExtension(levelPath).ToUpperInvariant();
+                        texNames = TexNamer.Names(meshes, delegate (Gm gm)
+                        {
+                            int nb = gm.Sk.Parents.Length; double[][] bw = new double[nb][];
+                            for (int b = 0; b < nb; b++) bw[b] = new double[] { gm.Sk.BindWorld[b][3], gm.Sk.BindWorld[b][7], gm.Sk.BindWorld[b][11] };
+                            return BoneNamer.Names(gm.Name, gm.Sk.Parents, bw);
+                        }, aType, aIndex, matTex, texOff, StaoDraws(), Platform, stem);
+                    }
+                    catch (Exception) { texNames = null; }
+                }
                 // mesh material ids index the animation table; each entry names its first material
                 if (nanim > 0)
                 {
@@ -1426,6 +1629,7 @@ namespace CodeK
                 {
                     int fmt = u32(p), size = u32(p + 4), width = u32(p + 8), off = u32(p + 12); p += 16;
                     TexData td = new TexData(); td.Index = k; td.Format = fmt; td.Width = width;
+                    td.Name = texNames != null && k < texNames.Length ? texNames[k] : "tex" + k.ToString("00");
                     if (g != null && off >= 0 && off + size <= g.Length)   // offset 0xFFFFFFFF = unused slot (PSP L2)
                     {
                         int w, h, mips; byte[] rgba = DecodeTexture(plat, fmt, width, size, g, off, out w, out h, out mips);
@@ -1433,7 +1637,7 @@ namespace CodeK
                         for (int q = 3; q < rgba.Length; q += 4) if (rgba[q] < 255) { td.HasAlpha = true; break; }
                         if (!string.IsNullOrEmpty(texDir))
                         {
-                            td.Path = System.IO.Path.Combine(texDir, "tex" + k.ToString("00") + ".png");
+                            td.Path = System.IO.Path.Combine(texDir, td.Name + ".png");
                             File.WriteAllBytes(td.Path, Png(rgba, w, h));
                         }
                     }
@@ -1696,7 +1900,7 @@ namespace CodeK
         }
 
         // ------------------------------------------------------------- PSP GE
-        class GeBlock { public int Material, VOff, Stride, Count, Next; public List<int[]> Prims = new List<int[]>(); }
+        class GeBlock { public int Offset, Material, VOff, Stride, Count, Next; public List<int[]> Prims = new List<int[]>(); }
 
         List<GeBlock> GeBlocks(int start, int end)
         {
@@ -1707,7 +1911,7 @@ namespace CodeK
                 // z = offset of the next block in a PSP world group's chain (size + 16), 0 on the last one
                 if ((z == 0 || z == size + 16) && size > 8 && size < 0x100000 && ((first >> 24) & 0xFF) == 0x1D && mat >= 0 && mat < 4096 && p + 16 + size <= d.Length)
                 {
-                    int q = p + 20; GeBlock b = new GeBlock(); b.Material = mat; b.Next = z;
+                    int q = p + 20; GeBlock b = new GeBlock(); b.Offset = p; b.Material = mat; b.Next = z;
                     while (q + 4 <= p + 16 + size)
                     {
                         int w = LE32(d, q); q += 4; int cmd = (w >> 24) & 0xFF;
@@ -1822,6 +2026,47 @@ namespace CodeK
         }
 
         // ------------------------------------------------------------- MWLD
+        // GameCube STAO: {material, prototype name, triangles} per STDL display list. Each 0x34-byte prototype record
+        // holds 8 slot offsets (+0x08, -1 = none) into the STDL area, which starts at the first list.
+        List<object[]> StaoDraws()
+        {
+            List<object[]> res = new List<object[]>();
+            if (staoStart < 0 || Platform != 4) return res;
+            List<GxBlock> blocks = new List<GxBlock>();
+            for (int p = Math.Max(staoStart, 16); p + 4 <= staoEnd; p++)
+            {
+                if (d[p] != 'L' || d[p + 1] != 'D' || d[p + 2] != 'T' || d[p + 3] != 'S') continue;
+                GxBlock b = new GxBlock(); b.Tag = "STDL"; b.Offset = p; b.Material = BE32(d, p - 4); b.Dl = p + 16;
+                int size = BE32(d, p - 16); if (size == 0) size = BE32(d, p - 8);
+                b.End = Math.Min(staoEnd, p + 16 + size); blocks.Add(b);
+            }
+            for (int i = 0; i + 1 < blocks.Count; i++) blocks[i].End = Math.Min(blocks[i].End, blocks[i + 1].Offset - 16);
+            if (blocks.Count == 0) return res;
+            int s0 = staoStart, nf = U32(s0), nv = U32(s0 + 4), nc = U32(s0 + 8), npro = U32(s0 + 12), p0 = s0 + 24 + nf * 20 + nv * 12 + nc * 8;
+            List<KeyValuePair<long, string>> starts = new List<KeyValuePair<long, string>>();
+            for (int i = 0; i < npro; i++) for (int k = 0; k < 8; k++)
+            {
+                uint off = (uint)U32(p0 + i * 0x34 + 8 + k * 4);
+                if (off != 0xFFFFFFFF) starts.Add(new KeyValuePair<long, string>(off, i < SonaNames.Length ? SonaNames[i] : "STAO_" + i.ToString("00")));
+            }
+            starts.Sort(delegate (KeyValuePair<long, string> a, KeyValuePair<long, string> b) { int c = a.Key.CompareTo(b.Key); return c != 0 ? c : string.CompareOrdinal(a.Value, b.Value); });
+            int bse = blocks[0].Offset - 16;
+            foreach (GxBlock b in blocks)
+            {
+                long rel = b.Offset - 16 - bse; string owner = "STAO";
+                foreach (KeyValuePair<long, string> st in starts) { if (st.Key <= rel) owner = st.Value; else break; }
+                int tris = 0;
+                for (int na = 1; na <= 8; na++)
+                {
+                    List<KeyValuePair<int, List<int>>> pr = GxTry(b.Dl, b.End, na, 0x10000); if (pr == null) continue;
+                    foreach (KeyValuePair<int, List<int>> kv in pr) tris += kv.Key == 0x90 ? kv.Value.Count / 3 : kv.Key == 0x80 ? kv.Value.Count / 2 : Math.Max(0, kv.Value.Count - 2);
+                    break;
+                }
+                res.Add(new object[] { b.Material, owner, Math.Max(1, tris) });
+            }
+            return res;
+        }
+
         void ParseSona(int start, int end)
         {
             // runs of capital letters / digits / '_' (NUL separated): one per STAO prototype
@@ -1865,15 +2110,17 @@ namespace CodeK
             int groupStart = p;
             // 0x94-byte group records: +0x24 vertex base, +0x28 first face, +0x2C face count; each group's
             // face and display-list indices count from its own vertex base (see codek/formats.py parse_mwld)
-            List<int[]> groups = new List<int[]>(); int fsum = 0;
-            for (int g = 0; g < ngroups; g++) { int q = p + g * 0x94; groups.Add(new int[] { U32(q + 0x24), U32(q + 0x28), U16(q + 0x2C) }); fsum += U16(q + 0x2C); }
-            if (!(nfaces > 0 && ngroups > 0 && fsum == nfaces)) { groups.Clear(); groups.Add(new int[] { 0, 0, nfaces }); }
+            List<int[]> groups = new List<int[]>(); int fsum = 0; List<string> gnames = new List<string>();
+            for (int g = 0; g < ngroups; g++) { int q = p + g * 0x94; groups.Add(new int[] { U32(q + 0x24), U32(q + 0x28), U16(q + 0x2C) }); fsum += U16(q + 0x2C); gnames.Add(CStr(d, q, 16)); }
+            string g0name = ngroups > 0 ? gnames[0] : "";
+            bool fallback = !(nfaces > 0 && ngroups > 0 && fsum == nfaces);
+            if (fallback) { groups.Clear(); groups.Add(new int[] { 0, 0, nfaces }); }
             m.Name = "World_" + (ngroups > 0 ? CStr(d, p, 16) : "MWLD");
             if (nfaces > 0)
             {
                 m.Source = "generic";
                 for (int i = 0; i < nverts; i++) m.Add(vp[i], vuv[i], vc[i], null);
-                List<int[]> colT = new List<int[]>();
+                List<int[]> colT = new List<int[]>(); m.GroupTris = new List<object[]>();
                 for (int gi = 0; gi < groups.Count; gi++)
                 {
                     int[] g = groups[gi]; int gt0 = m.T.Count;
@@ -1885,6 +2132,7 @@ namespace CodeK
                         else colT.Add(new int[] { f[0] + vb, f[1] + vb, f[2] + vb, 0, gi });   // 0xFFFF = collision only
                     }
                     TriSets.Tag(m.T, gt0, gi);
+                    m.GroupTris.Add(new object[] { fallback ? g0name : gnames[gi], gt0, m.T.Count });
                 }
                 if (colT.Count > 0)
                 {
@@ -1899,7 +2147,7 @@ namespace CodeK
                     List<int[]> tris = new List<int[]>();
                     int bi = 0;
                     foreach (GxBlock b in GxBlocks(groupStart, end)) if (b.Tag == "MWDL") { int t0 = tris.Count; GxToTris(b, nverts, tris, m.P); TriSets.Tag(tris, t0, bi++); }
-                    if (tris.Count > 0) { m.T = tris; m.Source = "gx-dl"; }
+                    if (tris.Count > 0) { m.T = tris; m.Source = "gx-dl"; m.GroupTris = new List<object[]> { new object[] { g0name, 0, tris.Count } }; }
                 }
                 if (Platform == 3)
                 {
@@ -1909,7 +2157,12 @@ namespace CodeK
                     m.T = new List<int[]>(); m.Source = "vif";
                     List<int[]> grecs = new List<int[]>(); for (int g = 0; g < ngroups; g++) grecs.Add(new int[] { 0, 0, 0 });
                     int after; List<PcObj> wobjs = PcDyno(groupStart + ngroups * 0x94 + U32(o + 16) * 64, end, grecs, out after);
-                    for (int gi = 0; gi < wobjs.Count; gi++) { int t0 = m.T.Count; PcWorldGroup(wobjs[gi], m); TriSets.Tag(m.T, t0, gi); }
+                    m.GroupTris = new List<object[]>();
+                    for (int gi = 0; gi < wobjs.Count; gi++)
+                    {
+                        int t0 = m.T.Count; PcWorldGroup(wobjs[gi], m); TriSets.Tag(m.T, t0, gi);
+                        if (gi < gnames.Count) m.GroupTris.Add(new object[] { gnames[gi], t0, m.T.Count });
+                    }
                 }
                 if (Platform == 6 && m.T.Count == 0 && colT.Count > 0)
                 {
@@ -1917,13 +2170,25 @@ namespace CodeK
                     // group after the group table and unk1 x 64 bytes (second header word = next block, 0 = last)
                     m.P = new List<int[]>(); m.UV = new List<double[]>(); m.C = new List<int[]>(); m.N = new List<double[]>();
                     m.T = new List<int[]>(); m.Source = "ge";
-                    int gi = 0, t0 = 0;
-                    foreach (GeBlock b in GeBlocks(groupStart + ngroups * 0x94 + U32(o + 16) * 64, end))
+                    // each group record holds 8 slot offsets at +0x64 (-1 = none) to its block chains, relative to start
+                    int wstart = groupStart + ngroups * 0x94 + U32(o + 16) * 64;
+                    List<long[]> slots = new List<long[]>();
+                    for (int g = 0; g < ngroups; g++) for (int k = 0; k < 8; k++)
                     {
-                        GeToMesh(b, m);
-                        if (b.Next == 0) { TriSets.Tag(m.T, t0, gi++); t0 = m.T.Count; }
+                        uint off = (uint)U32(groupStart + g * 0x94 + 0x64 + k * 4);
+                        if (off != 0xFFFFFFFF) slots.Add(new long[] { off, g });
                     }
-                    if (t0 < m.T.Count) TriSets.Tag(m.T, t0, gi);
+                    slots.Sort(delegate (long[] a, long[] b) { int c = a[0].CompareTo(b[0]); return c != 0 ? c : a[1].CompareTo(b[1]); });
+                    SortedDictionary<int, int[]> spans = new SortedDictionary<int, int[]>();
+                    foreach (GeBlock b in GeBlocks(wstart, end))
+                    {
+                        long rel = b.Offset - wstart; int gi = 0;
+                        foreach (long[] sl in slots) { if (sl[0] <= rel) gi = (int)sl[1]; else break; }
+                        int t0 = m.T.Count; GeToMesh(b, m); TriSets.Tag(m.T, t0, gi);
+                        if (!spans.ContainsKey(gi)) spans[gi] = new int[] { t0, m.T.Count }; else spans[gi][1] = m.T.Count;
+                    }
+                    m.GroupTris = new List<object[]>();
+                    foreach (KeyValuePair<int, int[]> kv in spans) m.GroupTris.Add(new object[] { gnames[kv.Key], kv.Value[0], kv.Value[1] });
                 }
             }
             else if (Platform == 3) { m.Source = "vif"; int bi = 0; foreach (VifBatch b in VifBatches(groupStart, end)) { int t0 = m.T.Count; VifToMesh(b, m); TriSets.Tag(m.T, t0, bi++); } }

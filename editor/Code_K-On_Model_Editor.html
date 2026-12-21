@@ -483,27 +483,35 @@ function parseMwld(R, o, end, platform) {
   // 0x94-byte group records: +0x24 vertex base, +0x28 first face, +0x2C face count; each group's
   // face and display-list indices count from its own vertex base (see codek/formats.py parse_mwld)
   let groups = [];
-  for (let g = 0; g < ngroups; g++) { const q = p + g * 0x94; groups.push({ vb: R.u32(q + 0x24), fs: R.u32(q + 0x28), fc: R.u16(q + 0x2C) }); }
-  if (!(nfaces && ngroups && groups.reduce((a, g) => a + g.fc, 0) === nfaces)) groups = [{ vb: 0, fs: 0, fc: nfaces }];
+  for (let g = 0; g < ngroups; g++) { const q = p + g * 0x94; groups.push({ name: cstr(R.d, q, 16), q, vb: R.u32(q + 0x24), fs: R.u32(q + 0x28), fc: R.u16(q + 0x2C) }); }
+  const allGroups = groups;
+  if (!(nfaces && ngroups && groups.reduce((a, g) => a + g.fc, 0) === nfaces)) groups = [{ name: ngroups ? allGroups[0].name : '', vb: 0, fs: 0, fc: nfaces }];
   const m = newMesh('World_' + (ngroups ? cstr(R.d, p, 16) : 'MWLD'), 'world', WORLD_SCALE);
   if (nfaces) {
     m.source = 'generic';
     for (const g of gen) addV(m, g.p, g.uv, g.c, null, g.rec);
-    for (const g of groups) for (let k = g.fs; k < g.fs + g.fc; k++) {
-      const f = faces[k];
-      if (f[3] !== 0xFFFF && Math.max(f[0], f[1], f[2]) + g.vb < nverts) m.T.push([f[0] + g.vb, f[1] + g.vb, f[2] + g.vb, f[3]]);   // 0xFFFF = collision only
+    // groupTris: [group name, first triangle, end] per world group (texture names, see textureNames)
+    m.groupTris = [];
+    for (const g of groups) {
+      const s0 = m.T.length;
+      for (let k = g.fs; k < g.fs + g.fc; k++) {
+        const f = faces[k];
+        if (f[3] !== 0xFFFF && Math.max(f[0], f[1], f[2]) + g.vb < nverts) m.T.push([f[0] + g.vb, f[1] + g.vb, f[2] + g.vb, f[3]]);   // 0xFFFF = collision only
+      }
+      m.groupTris.push([g.name, s0, m.T.length]);
     }
     if (platform === 4 && groups.length === 1) {
       const tris = [];
       for (const b of gxBlocks(R, gs, end)) if (b.tag === 'MWDL') gxToTris(R, b, nverts, tris, m.P);
-      if (tris.length) { m.T = tris; m.source = 'gx-dl'; }
+      if (tris.length) { m.T = tris; m.source = 'gx-dl'; m.groupTris = [[groups[0].name, 0, tris.length]]; }
     }
     if (platform === 3) {
       // PC world levels: the face list holds only collision faces; the drawn world is VIF packets per
       // group (8 slot headers each, like PC DYNO objects) after the group table and unk1 x 64 bytes
       m.P = []; m.UV = []; m.C = []; m.N = []; m.recs = []; m.T = []; m.source = 'vif';
       const { objs } = pcDyno(R, gs + ngroups * 0x94 + R.u32(o + 16) * 64, end, Array.from({ length: ngroups }, () => ({ nb: 0 })));
-      for (const ob of objs) pcWorldGroup(R, ob, m);
+      m.groupTris = [];
+      objs.forEach((ob, gi) => { const s0 = m.T.length; pcWorldGroup(R, ob, m); if (gi < allGroups.length) m.groupTris.push([allGroups[gi].name, s0, m.T.length]); });
       // an edited world vertex also moves the collision vertices at the same position
       const byPos = new Map(); for (const g_ of gen) { const k = g_.p.join(','); if (!byPos.has(k)) byPos.set(k, []); byPos.get(k).push(g_.rec); }
       m.P.forEach((p_, i) => { const l = byPos.get(p_.join(',')); if (l) m.recs[i].push(...l.map(r => Object.assign({}, r, { posOnly: true }))); });
@@ -512,13 +520,170 @@ function parseMwld(R, o, end, platform) {
       // PSP world levels (L2): collision-only face list; the drawn world is GE block chains per group
       // after the group table and unk1 x 64 bytes (second header word = next block offset, 0 = last)
       m.P = []; m.UV = []; m.C = []; m.N = []; m.recs = []; m.T = []; m.source = 'ge';
-      for (const b of geBlocks(R, gs + ngroups * 0x94 + R.u32(o + 16) * 64, end)) geToMesh(R, b, m);
+      // each group record holds 8 slot offsets at +0x64 (-1 = none) to its block chains, relative to start
+      const start = gs + ngroups * 0x94 + R.u32(o + 16) * 64, slots = [];
+      allGroups.forEach((g, gi) => { for (let k = 0; k < 8; k++) { const off = R.u32(g.q + 0x64 + k * 4); if (off !== 0xFFFFFFFF) slots.push([off, gi]); } });
+      slots.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+      const spans = new Map();
+      for (const b of geBlocks(R, start, end)) {
+        const rel = b.offset - start; let gi = 0;
+        for (const [off, g] of slots) { if (off <= rel) gi = g; else break; }
+        const s0 = m.T.length; geToMesh(R, b, m);
+        if (!spans.has(gi)) spans.set(gi, [s0, m.T.length]); else spans.get(gi)[1] = m.T.length;
+      }
+      m.groupTris = [...spans.entries()].sort((a, b) => a[0] - b[0]).map(([gi, sp]) => [allGroups[gi].name, sp[0], sp[1]]);
       const byPos = new Map(); for (const g_ of gen) { const k = g_.p.join(','); if (!byPos.has(k)) byPos.set(k, []); byPos.get(k).push(g_.rec); }
       m.P.forEach((p_, i) => { const l = byPos.get(p_.join(',')); if (l) m.recs[i].push(...l.map(r => Object.assign({}, r, { posOnly: true }))); });
     }
   } else if (platform === 3) { m.source = 'vif'; for (const b of vifBatches(R, gs, end)) vifToMesh(R, b, m); linkRecords(m, gen); }
   else if (platform === 6) { m.source = 'ge'; for (const b of geBlocks(R, gs, end)) geToMesh(R, b, m); linkRecords(m, gen); }
   return m;
+}
+
+
+// ------------------------------------------------------------------ texture names (see codek/texnames.py)
+// The files store no texture names; each texture is named after what draws it: the object, the world group or
+// the STAO scenery prototype (SONA names), a family name for several owners of one family (LAND_04 + LAND_07 ->
+// LAND), _frameN for flip-book frames, Head / Body / Hands (or the one bone) to tell one owner's textures
+// apart, then _01, _02. Unused textures are unused_NN, empty slots empty_NN.
+const SCENERY_NAMES = {
+  L1: { 2: 'BLOCK_01', 3: 'BLOCK_02', 4: 'FRELION_01', 5: 'FRELION_02', 6: 'KANKRELA', 7: 'KRABE_01', 8: 'KRABE_02', 9: 'MEGATANK_01',
+    10: 'MEGATANK_02', 11: 'MEGATANK_03', 12: 'RAMPANT', 13: 'TARENTULE_01', 14: 'TARENTULE_02', 15: 'OBMS_TEST_OMBRE' },
+  L2: { 12: 'OBMS_DESERT_01', 18: 'OBMS_DESERT_02', 19: 'OBMS_REVETEMENT_ODD_A_frame0', 20: 'OBMS_REVETEMENT_ODD_A_frame1',
+    21: 'OBMS_REVETEMENT_ODD_A_frame2', 22: 'OBMS_REVETEMENT_ODD_A_frame3', 23: 'OBMS_REVETEMENT_ODD_B_frame0', 24: 'OBMS_REVETEMENT_ODD_B_frame1',
+    25: 'OBMS_REVETEMENT_ODD_B_frame2', 26: 'OBMS_REVETEMENT_ODD_B_frame3', 27: 'OBMS_DESERT_TREE' },
+  L14: { 21: 'OBMS_REVETEMENT_ODD_A_frame0', 22: 'OBMS_REVETEMENT_ODD_A_frame1', 23: 'OBMS_REVETEMENT_ODD_A_frame2', 24: 'OBMS_REVETEMENT_ODD_A_frame3',
+    25: 'OBMS_REVETEMENT_ODD_B_frame0', 26: 'OBMS_REVETEMENT_ODD_B_frame1', 27: 'OBMS_REVETEMENT_ODD_B_frame2', 28: 'OBMS_REVETEMENT_ODD_B_frame3' }
+};
+function animFrames(tin, mat) {
+  const A = tin.anims, M = tin.materials;
+  if (!(mat >= 0 && mat < A.length)) return [];
+  const a = A[mat], n = a.type <= 1 ? 1 : a.type, out = [];
+  for (let k = 0; k < n; k++) { const mi = a.index + k; if (mi >= 0 && mi < M.length) out.push([M[mi].texture, n > 1 ? [mat, k] : null]); }
+  return out;
+}
+function staoDraws(lvl) {
+  // GameCube STAO: [material, prototype name, triangles] per STDL display list; each 0x34-byte prototype record
+  // holds 8 slot offsets (+0x08, -1 = none) into the STDL area, which starts at the first list
+  const R = new Rd(lvl.data, lvl.le), d = lvl.data, ch = lvl.chunks;
+  const st = ch.find(c => c.tag === 'STAO'), so = ch.find(c => c.tag === 'SONA');
+  if (!st || !so) return [];
+  const names = (String.fromCharCode(...d.subarray(so.offset + 8, so.offset + 8 + so.size)).match(/[A-Z][A-Z0-9_]{2,}/g)) || [];
+  const s = st.offset + 8, end = st.offset + 8 + st.size, blocks = [];
+  for (let p = s; p + 4 <= end; p++) {
+    if (d[p] !== 0x4C || d[p + 1] !== 0x44 || d[p + 2] !== 0x54 || d[p + 3] !== 0x53) continue;   // 'LDTS'
+    const size = R.v.getUint32(p - 16, false) || R.v.getUint32(p - 8, false);
+    blocks.push({ offset: p, material: R.v.getUint32(p - 4, false), dl: p + 16, end: Math.min(end, p + 16 + size) });
+  }
+  for (let i = 0; i + 1 < blocks.length; i++) blocks[i].end = Math.min(blocks[i].end, blocks[i + 1].offset - 16);
+  if (!blocks.length) return [];
+  const nf = R.u32(s), nv = R.u32(s + 4), nc = R.u32(s + 8), npro = R.u32(s + 12), p0 = s + 24 + nf * 20 + nv * 12 + nc * 8, starts = [];
+  for (let i = 0; i < npro; i++) for (let k = 0; k < 8; k++) {
+    const off = R.u32(p0 + i * 0x34 + 8 + k * 4);
+    if (off !== 0xFFFFFFFF) starts.push([off, i < names.length ? names[i] : 'STAO_' + String(i).padStart(2, '0')]);
+  }
+  starts.sort((a, b) => a[0] - b[0] || (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0));
+  const base = blocks[0].offset - 16;
+  return blocks.map(b => {
+    const rel = b.offset - 16 - base; let owner = 'STAO';
+    for (const [off, nm] of starts) { if (off <= rel) owner = nm; else break; }
+    let tris = 0;
+    for (let na = 1; na <= 8; na++) {
+      const pr = gxTry(R, b.dl, b.end, na, 0x10000); if (!pr) continue;
+      for (const [kind, idx] of pr) tris += kind === 0x90 ? Math.floor(idx.length / 3) : kind === 0x80 ? Math.floor(idx.length / 2) : Math.max(0, idx.length - 2);
+      break;
+    }
+    return [b.material, owner, Math.max(1, tris)];
+  });
+}
+function textureNames(lvl, tin, levelName) {
+  if (!tin) return [];
+  const ntex = tin.textures.length, meshes = lvl ? lvl.meshes : [], meshNames = new Set(meshes.map(m => m.name));
+  const ownerOf = n => { const mm = /^(.*)_(\d+)$/.exec(n); return mm && meshNames.has(mm[1]) ? mm[1] : n; };
+  const family = n => n.split('_').map(w => w.replace(/\d+$/, '')).filter(w => w).join('_') || n;
+  const use = new Map(), bones = new Map();             // texture -> Map(key -> [owner, frame, count]); 'ti|owner' -> Map(bone -> w)
+  const add = (U, ti, owner, fr, n) => {
+    if (!U.has(ti)) U.set(ti, new Map());
+    const key = owner + '|' + (fr ? fr.join(',') : ''), m = U.get(ti);
+    if (m.has(key)) m.get(key)[2] += n; else m.set(key, [owner, fr, n]);
+  };
+  for (const m of meshes) {
+    if (m.kind === 'collision') continue;
+    const sk = m.skin && m.skin.sv && m.skin.names ? m.skin : null;
+    const ranges = m.kind === 'world' && m.groupTris && m.groupTris.length ? m.groupTris : [[m.kind === 'world' ? '' : m.name, 0, m.T.length]];
+    for (const [gname, a, b] of ranges) {
+      const owner = m.kind === 'world' ? (gname && !/^\d*$/.test(gname) ? gname : 'World') : ownerOf(m.name);
+      for (let t = a; t < b; t++) {
+        const tri = m.T[t], fr = animFrames(tin, tri[3]);
+        for (const [ti, k] of fr) add(use, ti, owner, k, 1);
+        if (sk) for (const [ti] of fr) {
+          const key = ti + '|' + owner; if (!bones.has(key)) bones.set(key, new Map()); const C = bones.get(key);
+          const addB = (n, w) => C.set(n, (C.get(n) || 0) + w);
+          for (let j = 0; j < 3; j++) {
+            const v = sk.sv[tri[j]]; if (!v) continue;
+            const [, , b0, b1, w0, w1] = v;
+            if (b1 === 255 || w1 === 0) addB(sk.names[b0], 1);
+            else { const tw = (w0 + w1) || 1; addB(sk.names[b0], w0 / tw); addB(sk.names[b1], w1 / tw); }
+          }
+        }
+      }
+    }
+  }
+  if (lvl && lvl.platform === 4) {
+    const scen = new Map();
+    for (const [mat, owner, ntri] of staoDraws(lvl)) for (const [ti, k] of animFrames(tin, mat)) add(scen, ti, owner, k, ntri);
+    const sum = m => [...m.values()].reduce((x, e) => x + e[2], 0);
+    // scenery names only textures no object or world group draws, so every platform agrees
+    for (const [ti, c] of scen) if (!use.has(ti) || sum(use.get(ti)) < 0.05 * (sum(use.get(ti)) + sum(c))) use.set(ti, c);
+  }
+  const stem = String(levelName || '').replace(/\.[^.]*$/, '').toUpperCase();
+  const table = lvl && lvl.platform !== 4 ? SCENERY_NAMES[stem] || {} : {};
+  const names = [], dominant = [];
+  const region = C => {
+    let tot = 0; for (const w of C.values()) tot += w; tot = tot || 1;
+    const keys = [...C.keys()];
+    if (keys.some(n => n.startsWith('Bip01'))) {
+      let head = 0, hand = 0;
+      for (const [n, w] of C) { if (/Head|Neck|Hair|Pony/.test(n)) head += w; if (/Hand|Finger/.test(n)) hand += w; }
+      return head / tot >= 0.6 ? 'Head' : hand / tot >= 0.6 ? 'Hands' : 'Body';
+    }
+    let bn = null, bw = -1; for (const [n, w] of C) if (w > bw) { bn = n; bw = w; }
+    return bw / tot >= 0.9 && bn !== 'Root' && bn !== 'Body' ? bn.replace(/ /g, '') : null;
+  };
+  for (let ti = 0; ti < ntex; ti++) {
+    if (tin.textures[ti].offset === 0xFFFFFFFF) { names.push('empty_' + String(ti).padStart(2, '0')); dominant.push(null); continue; }
+    if (table[ti]) { names.push(table[ti]); dominant.push(null); continue; }
+    let u = use.get(ti);
+    if (!u) { names.push('unused_' + String(ti).padStart(2, '0')); dominant.push(null); continue; }
+    let byOwner = new Map();
+    for (const [o, , n] of u.values()) byOwner.set(o, (byOwner.get(o) || 0) + n);
+    const total = [...byOwner.values()].reduce((x, y) => x + y, 0);
+    const stray = [...byOwner].filter(([, n]) => n < 0.02 * total).map(([o]) => o);
+    if (stray.length < byOwner.size) {          // a few stray triangles don't decide a name
+      for (const o of stray) byOwner.delete(o);
+      u = new Map([...u].filter(([, e]) => byOwner.has(e[0])));
+    }
+    const owners = [...byOwner.keys()], fams = new Set(owners.map(family));
+    let top = null, tn = -1; for (const [o, n] of byOwner) if (n > tn) { top = o; tn = n; }
+    const parts = owners.map(o => o.split('_')), common = [];
+    for (let i = 0; i < Math.min(...parts.map(x => x.length)); i++) { if (parts.every(x => x[i] === parts[0][i])) common.push(parts[0][i]); else break; }
+    let base;
+    if (owners.length > 1 && fams.size === 1) base = [...fams][0];
+    else if (owners.length > 1 && common.length >= 2 && !owners.every(o => o === 'World')) base = common.join('_');
+    else base = top;
+    // mostly a flip-book frame for its main owner: its place in the first sequence it plays in
+    let fN = 0, sN = 0, mn = null;
+    for (const [o, k, n] of u.values()) if (o === top) { if (k) { fN += n; if (!mn || k[0] < mn[0] || (k[0] === mn[0] && k[1] < mn[1])) mn = k; } else sN += n; }
+    if (mn && fN > sN) base += '_frame' + mn[1];
+    names.push(base); dominant.push(owners.length === 1 ? top : null);
+  }
+  const groupBy = () => { const g = new Map(); names.forEach((n, i) => { if (!g.has(n)) g.set(n, []); g.get(n).push(i); }); return g; };
+  for (const [n, tis] of groupBy()) if (tis.length > 1) for (const ti of tis) {
+    const o = dominant[ti], C = o ? bones.get(ti + '|' + o) : null;
+    const r = C && C.size ? region(C) : null; if (r) names[ti] = n + '_' + r;
+  }
+  for (const [n, tis] of groupBy()) if (tis.length > 1) tis.forEach((ti, j) => { names[ti] = n + '_' + String(j + 1).padStart(2, '0'); });
+  return names.map(n => n.replace(/[^A-Za-z0-9_]/g, '_'));
 }
 
 // ------------------------------------------------------------------ DYNO
@@ -1820,7 +1985,7 @@ const NJ = (() => {
 })();
 
 G.CodeK = { boneNames, parseCam, parseDataBin, markerScene, NJ, SK, PLATFORM, WORLD_SCALE, DYN_SCALE, lzssDecompress, lzssCompress, loadBytes, parseLevel, writeLevel, parseTin, writeTin,
-  parseGfx, writeGfx, parseCp2, decodeTexture, encodeTexture, layout, sniff, computeNormals };
+  parseGfx, writeGfx, parseCp2, decodeTexture, encodeTexture, layout, sniff, computeNormals, textureNames };
 })(typeof globalThis !== 'undefined' ? globalThis : window);
 
 </script>
@@ -3045,6 +3210,12 @@ function activate(i) {
   const L = S.levels[i]; if (L.markers) $('tCol').checked = true;   // markers are coloured per zone / entity kind
   S.cur = L; S.undo = []; S.redo = []; S.selMesh = -1; S.selVerts = []; S.selTex = -1;
   if (L.gfx && L.tin && !L.gfx.parsed) L.gfx.parsed = K.parseGfx(L.gfx.bytes, L.tin.parsed);
+  if (L.gfx && L.gfx.parsed && L.tin && L.level && !L.fmdx && !L.markers && L.gfx.namedFor !== L.level) {
+    // the files carry no texture names: name each after what draws it (K.textureNames, codek/texnames.py)
+    const tn = K.textureNames(L.level.parsed, L.tin.parsed, L.level.name);
+    L.gfx.parsed.textures.forEach((t, i) => { if (tn[i]) t.name = tn[i]; });
+    L.gfx.namedFor = L.level;
+  }
   const tin = L.tin && L.tin.parsed, gfx = L.gfx && L.gfx.parsed;
   L.scene = {
     name: (L.level ? L.level.name : L.tin.name).replace(/\./g, '_'),

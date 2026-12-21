@@ -18,6 +18,7 @@ Platform id (2nd u32 of a decompressed level / tin):  3 = PC (PS2-derived data),
 4 = GameCube (big endian), 6 = PSP.
 """
 import struct, math
+from collections import defaultdict
 
 PLATFORM_NAMES = {3: 'PC', 4: 'GameCube', 6: 'PSP'}
 
@@ -680,7 +681,14 @@ def parse_mwld(data, e, ch, platform):
                     alltris.append((a + vb, b + vb, c + vb, mat))
         mesh.generic_tris = alltris
         # material 0xFFFF = collision-only faces (never drawn)
-        mesh.tris = [t for t in alltris if t[3] != 0xFFFF]
+        mesh.tris = []; gt = []
+        for g in groups:
+            s0 = len(mesh.tris); vb = g['vertex_base']
+            for a, b, c, mat, fl in faces[g['face_start']:g['face_start'] + g['face_count']]:
+                if max(a, b, c) + vb < nverts and mat != 0xFFFF:
+                    mesh.tris.append((a + vb, b + vb, c + vb, mat))
+            gt.append((g['name'], s0, len(mesh.tris)))
+        mesh.meta['group_tris'] = gt
         if platform == 4 and len(groups) == 1:
             # single-group levels: the display lists are authoritative (L245's generic list has a bad face)
             blocks = [b for b in find_gx_blocks(data, group_start, ch['end']) if b['tag'] == 'MWDL']
@@ -690,6 +698,7 @@ def parse_mwld(data, e, ch, platform):
                 gx_prims_to_tris(prims, b['material'], tris, mesh.positions)
             if tris:
                 mesh.tris = tris; mesh.source = 'gx-dl'
+                mesh.meta['group_tris'] = [(groups[0]['name'], 0, len(tris))]
     elif platform == 3:
         mesh.source = 'vif'
         for bt in parse_vif_batches(data, group_start, ch['end'], e):
@@ -707,8 +716,13 @@ def parse_mwld(data, e, ch, platform):
         mesh.extra = []
         start = group_start + ngroups * 0x94 + unk1 * 64
         objs, _ = parse_pc_dyno(data, start, ch['end'], [dict(nbones=0) for _ in range(ngroups)])
+        gt = []
         for gi, ob in enumerate(objs):
+            s0 = len(mesh.tris)
             _pc_world_group(data, ob, mesh, gi)
+            if gi < len(groups):
+                gt.append((groups[gi]['name'], s0, len(mesh.tris)))
+        mesh.meta['group_tris'] = gt
         mesh.source = 'vif'
         mesh.meta['collision_tris'] = collision      # indices into meta['generic_vertices']
         mesh.generic_tris = []
@@ -721,12 +735,23 @@ def parse_mwld(data, e, ch, platform):
         mesh.extra = []
         start = group_start + ngroups * 0x94 + unk1 * 64
         blocks = parse_ge_blocks(data, start, ch['end'])
-        gi = 0
+        # each group record holds 8 slot offsets at +0x64 (-1 = none) to its block chains, relative to start
+        slots = sorted((r.u32(g['offset'] + 0x64 + k * 4), gi) for gi, g in enumerate(groups) for k in range(8)
+                       if r.u32(g['offset'] + 0x64 + k * 4) != 0xFFFFFFFF)
+        spans = defaultdict(list)
         for b in blocks:
+            rel = b['offset'] - start; gi = 0
+            for off, g in slots:
+                if off <= rel:
+                    gi = g
+                else:
+                    break
             b['group'] = gi
+            s0 = len(mesh.tris)
             ge_block_to_mesh(data, b, mesh)
-            if struct.unpack_from('<I', data, b['offset'] + 4)[0] == 0:
-                gi += 1
+            spans[gi].append((s0, len(mesh.tris)))
+        # blocks come in group order, so each group's triangles are one run
+        mesh.meta['group_tris'] = [(groups[gi]['name'], sp[0][0], sp[-1][1]) for gi, sp in sorted(spans.items())]
         mesh.source = 'ge'
         mesh.meta['ge_blocks'] = blocks
         mesh.meta['collision_tris'] = collision
@@ -1440,4 +1465,16 @@ def load_scene(level_path=None, tin_path=None, gfx_path=None, cp2_path=None, dec
                 sk.names = bone_names(m.name, sk.parents, [[w[0][3], w[1][3], w[2][3]] for w in sk.bind_world])
             except Exception:
                 pass
+    if getattr(sc, 'tin', None) and level_path:
+        # the files carry no texture names either; name each texture after what draws it (texnames.py)
+        from .texnames import texture_names
+        try:
+            ld = getattr(sc, 'level_data', None)
+            sc.texture_names = texture_names(sc, ld, getattr(sc, 'level_endian', None), sc.chunks if ld is not None else None)
+        except Exception:
+            sc.texture_names = []
+        for t in sc.textures:
+            i = t['header']['index']
+            if i < len(sc.texture_names):
+                t['name'] = sc.texture_names[i]
     return sc
