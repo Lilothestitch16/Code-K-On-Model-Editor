@@ -30,6 +30,16 @@ python codek_tool.py textures chr_MU_body01.bin -o tex
 python codek_tool.py inject-pack chr_MU_body01.bin mugi_body01 new.png -o chr_MU_body01_new.bin
 ```
 
+**Level chunks (3ds Max):** the Options group has one checkbox per level chunk:
+* *MWLD world mesh* and *DYNO objects* (on by default) import the world and the characters/objects.
+* *STAO scenery prototypes* adds a `STAO_prototypes` group with one marker per static-object prototype. Their geometry and placement are not decoded yet, so the markers sit at the level root.
+* *SONA names* labels those markers (`OBMS_DESERT_TREE01`, `BLOCK`, ...) and stores the list on the level root (`codek_sona`).
+* *VOX1 collision* adds `World_01_collision`: the collision-only faces (material 0xFFFF), see-through and not rendered. The VOX1 grid header is stored on the root (`codek_vox1`).
+* *LIGT lights* adds an Omni light per LIGT record with the game's colour, switched off and lined up under `LIGT_lights`. The raw position is kept in each light's user properties (`codek_raw_position`) because the mapping onto the world is not solved.
+* *ENGD ambient colour* sets the scene's ambient colour to the level's ENGD colour (L2 37,42,79; character levels 158,158,158).
+
+**Yellow wire bones (3ds Max):** with *Yellow wire bones* on (the default), each bone is a yellow, non-renderable spline octahedron from its joint to each child (a small diamond on end bones), so the skeleton stays visible as wireframe in shaded viewports. The Skin modifier and clip keying use them like normal bones. Turn it off for standard 3ds Max Bone objects.
+
 **K-On! packs in 3ds Max:** the importer has a *K-On! character packs (.bin)* section. *Add packs...* opens a multi-select file dialog (body, hair, std, instruments). *Add matching hair* adds `chr_XX_hair*.bin` for each body or std pack. With *Combine into one character* on, body/std + hair come in as one character on one rig, with the face expressions as hidden objects. If more than one full character (a `body` or `std` pack) is in the list, each pack is imported on its own instead, one metre apart. The Options above (scale, textures, colours, normals, Bones + Skin, culling, Split objects) apply. A single `.bin` can still be picked in the Level field.
 
 **Splitting objects (3ds Max):** the importer's *Split objects* list breaks each mesh into several objects. *By material* (the default) gives one object per material (`World_01_mat12`). *By triangle set* gives one object per game draw batch: a world group on big levels (37 on L2), a display-list block on characters and objects, a mesh set on Mugi's packs (`_set03`). *Off* keeps one object per mesh. Skinned pieces each get their own Skin modifier on the shared bones, with the original weights.
@@ -70,8 +80,8 @@ Header `u32 version (3), u32 platform, u32 body size`, then chunks `tag[4] u32 s
 | `SONA` | One NUL-separated name per STAO prototype (`OBMS_DESERT_ROCHE01E`, `OBMS_DESERT_TREE01`; in L1 the monster spawners `BLOCK`, `KANKRELA`, `MEGATANK`, …) |
 | `DYNO` | Dynamic objects (named meshes) |
 | `VOX1` | Collision voxel grid (64-byte header, then cells; kept raw) |
-| `LIGT` | `u32 0, u32 0, u32 n`, then n x (`rgb0`, `u16`, `u16`) light/colour table |
-| `ENGD` | End marker |
+| `LIGT` | u32 nlights, u32 0, u32 nvalues; nlights x 32 (s32 x,y,z raw, u8 r,g,b,a, u32 flags 0x100, 12 bytes 0); then nvalues x 8 (colour + u32) |
+| `ENGD` | u32 4, u32 4, u8 r,g,b,a: level colour (ambient); last chunk |
 
 GameCube display-list sub-blocks inside chunks: tag `LDWM`/`LDYD`/`LDHS`/`LDTS` (= MWDL / DYDL / SHDL / STDL). The 16 bytes before the tag hold the list size (at tag−16, or at tag−8 when that is 0) and the material (u32 at tag−4); the GX list starts 16 bytes after the tag. Opcodes 0x80 quads, 0x90 triangles, 0x98 strip, 0xA0 fan (low 3 bits = VAT), `u16 count`, then per vertex N × `u16` indices (the first is the vertex index). One DYDL per material; SHDL closes an object.
 
@@ -155,7 +165,7 @@ Raw pixel data addressed by the tin offsets (the offsets add up exactly to the b
 `u32 100, u32 record count`, then 48-byte records, type at +12:
 * `4` group: u16 x4 counts at +24, name at +32 (`Plateforme`, `teleport`, `PFdebut`, `PFfinal`, `NODE_TMP_PLAYER_`)
 * `1` point: u16 kind at +18, u32 id at +20, f32 x,y,z at +28, two u32 params at +40
-* `5` link: u32 from-id and to-id at +32/+36, then f32 (100.0, 0.5, 0.5): path edges between points
+* `5` link: u32 from-id and to-id at +28/+32, then f32 x3 at +36 (100.0, 0.5, 0.5): path edges between points
 * a tail section follows (752 bytes in L1).
 Character levels carry a 112-byte file with one `Node_Standard` point. `codek_tool.py info L1.cp2` lists the groups. The point coordinates do not match the world mesh under any clean scale or axis mapping, so they are reported, not placed.
 
@@ -179,6 +189,22 @@ Hands and hair are separate models with their own rigs, but they share bones wit
 **UVR texture**: `GBIX` (8 bytes), `UVRT` u32 size, u8 palette format (1 = BGR565; 0 = 5551, 2 = 4444, 3 = 8888 decoded too), u8 data format (low nibble 6 = 4-bit, 0xA = 8-bit indices; bit 7 = PSP swizzle, 16-byte × 8-row blocks), u16 0, u16 width, u16 height, palette, indices. Re-encoding keeps the size and format: images with no more colours than the palette keep them exactly, others go through median cut. Every copy of a texture in the pack (the skin texture is stored three times) is rewritten.
 
 ---
+
+## Extractor (`codek_extract.py`, `Extract.bat`)
+One command pulls everything out of the game files. On Windows, drop files or a whole folder onto `Extract.bat`; output goes to an `extracted` folder next to the first file.
+```
+python codek_extract.py L2.GCN L2tin.pc L2gfx.pc L2.cp2          # or just the folder
+python codek_extract.py C:\game\levels -o C:\out -f glb,fbx,obj
+```
+| Input | Written |
+|---|---|
+| level `.GCN` / `.PC` / `.PSP` | `<name>_decompressed.bin`, `chunks/NN_TAG.bin` (each chunk raw), `level.json` (platform, chunks, SONA names, lights, meshes with world groups, bones and clip names, display-list counts), `textures/*.png` and `models/` (default GLB + FBX, with bones and every clip; SMD writes one file per clip) when the level's `tin.pc`/`gfx.pc` sit next to it, and the level's `.cp2` |
+| `tin.pc` / `gfx.pc` | both files decompressed, every texture as PNG, `textures.json` (materials, animation table, texture headers). Either file brings its partner. |
+| `.cp2` | `_cp2.json` (groups, points, links) and `_cp2.obj` (points per group, links as lines; coordinates as stored) |
+| K-On! `.bin` | the pack's files in their folder tree, textures, models |
+| anything else (`CAM.BIN`, `data.BIN`) | decompressed copy |
+
+Options: `-f` model formats (`glb,gltf,fbx,dae,smd,obj`), `--no-models`, `--double-sided`.
 
 ## Verification done
 * The LZSS decoder hits every declared size; the encoder round-trips 2 MB banks.

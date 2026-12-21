@@ -199,6 +199,14 @@ namespace CodeK
         public int[] MaterialTexture = new int[0];
         public bool[] MaterialSingle = new bool[0];   // always single-sided (Ninja outline hulls)
         public string Log = "";
+        // level chunks besides MWLD/DYNO (positions in LIGT/STAO are stored as read: their mapping onto the world is unresolved)
+        public string[] SonaNames = new string[0];          // SONA: one name per STAO prototype
+        public int[] StaoCounts = new int[0];               // STAO: faces, vertices, colours, prototypes, instances
+        public int[] LightRaw = new int[0];                 // LIGT: s32 x,y,z per light (raw)
+        public int[] LightColors = new int[0];              // LIGT: r,g,b,a per light
+        public int[] VoxHeader = new int[0];                // VOX1: four header words
+        public int[] EngdColor = new int[0];                // ENGD: r,g,b,a
+        Gm Collision;
         public double WorldScale = 1.0 / 256.0;
         public double DynScale = 1.0 / 4096.0;
 
@@ -639,8 +647,13 @@ namespace CodeK
                     while (nxt + 8 <= d.Length && Array.IndexOf(known, Tag(nxt)) < 0) nxt += 4;
                     int end = Math.Min(nxt, d.Length);
                     Log += tag + "(" + size + ") ";
-                    if (tag == "MWLD") meshes.Add(ParseMwld(start, end));
+                    if (tag == "MWLD") { meshes.Add(ParseMwld(start, end)); if (Collision != null) meshes.Add(Collision); }
                     else if (tag == "DYNO") meshes.AddRange(ParseDyno(start, end));
+                    else if (tag == "SONA") ParseSona(start, end);
+                    else if (tag == "STAO" && start + 20 <= end) StaoCounts = new int[] { U32(start), U32(start + 4), U32(start + 8), U32(start + 12), U32(start + 16) };
+                    else if (tag == "VOX1" && start + 16 <= end) VoxHeader = new int[] { U32(start), U32(start + 4), U32(start + 8), U32(start + 12) };
+                    else if (tag == "LIGT") ParseLigt(start, end);
+                    else if (tag == "ENGD" && start + 12 <= end) EngdColor = new int[] { d[start + 8], d[start + 9], d[start + 10], d[start + 11] };
                     if (tag == "ENGD") break;
                     o = nxt;
                 }
@@ -1058,6 +1071,31 @@ namespace CodeK
         }
 
         // ------------------------------------------------------------- MWLD
+        void ParseSona(int start, int end)
+        {
+            // runs of capital letters / digits / '_' (NUL separated): one per STAO prototype
+            List<string> names = new List<string>(); StringBuilder sb = new StringBuilder();
+            for (int q = start; q <= end; q++)
+            {
+                char c = q < end ? (char)d[q] : '\0';
+                if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') sb.Append(c);
+                else { if (sb.Length >= 3 && sb[0] >= 'A' && sb[0] <= 'Z') names.Add(sb.ToString()); sb.Length = 0; }
+            }
+            SonaNames = names.ToArray();
+        }
+        void ParseLigt(int start, int end)
+        {
+            // u32 nlights, u32 0, u32 nvalues; nlights x 32: s32 x,y,z, u8 r,g,b,a, u32 flags, 12 bytes 0; then nvalues x 8
+            int n = U32(start); if (n < 0 || n > 4096) return;
+            List<int> pos = new List<int>(), col = new List<int>();
+            for (int i = 0; i < n; i++)
+            {
+                int q = start + 12 + 32 * i; if (q + 32 > end) break;
+                pos.Add(U32(q)); pos.Add(U32(q + 4)); pos.Add(U32(q + 8));
+                for (int k = 0; k < 4; k++) col.Add(BigEndian ? d[q + 12 + k] : d[q + 15 - k]);
+            }
+            LightRaw = pos.ToArray(); LightColors = col.ToArray();
+        }
         Gm ParseMwld(int o, int end)
         {
             int nfaces = U32(o), nverts = U32(o + 4), ngroups = U32(o + 12);
@@ -1084,16 +1122,26 @@ namespace CodeK
             {
                 m.Source = "generic";
                 for (int i = 0; i < nverts; i++) m.Add(vp[i], vuv[i], vc[i], null);
+                List<int[]> colT = new List<int[]>();
                 for (int gi = 0; gi < groups.Count; gi++)
                 {
                     int[] g = groups[gi]; int gt0 = m.T.Count;
                     for (int k = g[1]; k < g[1] + g[2]; k++)
                     {
                         int[] f = faces[k]; int vb = g[0];
-                        if (f[3] != 0xFFFF && f[0] + vb < nverts && f[1] + vb < nverts && f[2] + vb < nverts)   // 0xFFFF = collision only
-                            m.T.Add(new int[] { f[0] + vb, f[1] + vb, f[2] + vb, f[3] });
+                        if (f[0] + vb >= nverts || f[1] + vb >= nverts || f[2] + vb >= nverts) continue;
+                        if (f[3] != 0xFFFF) m.T.Add(new int[] { f[0] + vb, f[1] + vb, f[2] + vb, f[3] });
+                        else colT.Add(new int[] { f[0] + vb, f[1] + vb, f[2] + vb, 0, gi });   // 0xFFFF = collision only
                     }
                     TriSets.Tag(m.T, gt0, gi);
+                }
+                if (colT.Count > 0)
+                {
+                    // collision-only faces as their own mesh (imported with the VOX1 / collision option)
+                    Gm cm = new Gm(); cm.Name = m.Name + "_collision"; cm.Kind = "collision"; cm.Scale = m.Scale; cm.Source = "generic";
+                    cm.P = new List<int[]>(m.P); cm.UV = new List<double[]>(m.UV); cm.C = new List<int[]>(m.C);
+                    cm.N = new List<double[]>(m.N); cm.T = colT;
+                    Collision = cm;
                 }
                 if (Platform == 4 && groups.Count == 1)
                 {

@@ -733,7 +733,7 @@ def parse_ligt(data, e, ch):
 def parse_cp2(data, e):
     """Control-point file.  Header: u32 version (100), u32 record count, then 48-byte records:
     +12 u32 type -- 4 = group (u16 x4 counts at +24, name at +32), 1 = point (u16 kind at +18, u32 id at +20,
-    f32 x3 position at +28, params at +40), 5 = link (u32 from/to ids at +32/+36, f32 x3 at +40).
+    f32 x3 position at +28, params at +40), 5 = link (u32 from/to ids at +28/+32, f32 x3 at +36).
     Small files (character levels) hold a single named record.  Point positions are in an unresolved
     space: they do not line up with the world mesh under any clean scale/axis mapping."""
     r = R(data, e)
@@ -751,7 +751,7 @@ def parse_cp2(data, e):
             points.append(dict(kind=r.u16(p + 18), id=r.u32(p + 20), pos=[round(r.f32(p + 28 + 4 * k), 4) for k in range(3)],
                                params=[r.u32(p + 40), r.u32(p + 44)], group=len(groups) - 1))
         elif t == 5:
-            links.append(dict(src=r.u32(p + 32), dst=r.u32(p + 36), values=[round(r.f32(p + 40 + 4 * k), 4) for k in range(2)]))
+            links.append(dict(src=r.u32(p + 28), dst=r.u32(p + 32), values=[round(r.f32(p + 36 + 4 * k), 4) for k in range(3)]))
         elif t != 0:
             break
         p += 48; n += 1

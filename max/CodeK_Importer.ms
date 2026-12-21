@@ -228,6 +228,14 @@ namespace CodeK
         public int[] MaterialTexture = new int[0];
         public bool[] MaterialSingle = new bool[0];   // always single-sided (Ninja outline hulls)
         public string Log = \"\";
+        // level chunks besides MWLD/DYNO (positions in LIGT/STAO are stored as read: their mapping onto the world is unresolved)
+        public string[] SonaNames = new string[0];          // SONA: one name per STAO prototype
+        public int[] StaoCounts = new int[0];               // STAO: faces, vertices, colours, prototypes, instances
+        public int[] LightRaw = new int[0];                 // LIGT: s32 x,y,z per light (raw)
+        public int[] LightColors = new int[0];              // LIGT: r,g,b,a per light
+        public int[] VoxHeader = new int[0];                // VOX1: four header words
+        public int[] EngdColor = new int[0];                // ENGD: r,g,b,a
+        Gm Collision;
         public double WorldScale = 1.0 / 256.0;
         public double DynScale = 1.0 / 4096.0;
 
@@ -668,8 +676,13 @@ namespace CodeK
                     while (nxt + 8 <= d.Length && Array.IndexOf(known, Tag(nxt)) < 0) nxt += 4;
                     int end = Math.Min(nxt, d.Length);
                     Log += tag + \"(\" + size + \") \";
-                    if (tag == \"MWLD\") meshes.Add(ParseMwld(start, end));
+                    if (tag == \"MWLD\") { meshes.Add(ParseMwld(start, end)); if (Collision != null) meshes.Add(Collision); }
                     else if (tag == \"DYNO\") meshes.AddRange(ParseDyno(start, end));
+                    else if (tag == \"SONA\") ParseSona(start, end);
+                    else if (tag == \"STAO\" && start + 20 <= end) StaoCounts = new int[] { U32(start), U32(start + 4), U32(start + 8), U32(start + 12), U32(start + 16) };
+                    else if (tag == \"VOX1\" && start + 16 <= end) VoxHeader = new int[] { U32(start), U32(start + 4), U32(start + 8), U32(start + 12) };
+                    else if (tag == \"LIGT\") ParseLigt(start, end);
+                    else if (tag == \"ENGD\" && start + 12 <= end) EngdColor = new int[] { d[start + 8], d[start + 9], d[start + 10], d[start + 11] };
                     if (tag == \"ENGD\") break;
                     o = nxt;
                 }
@@ -1087,6 +1100,31 @@ namespace CodeK
         }
 
         // ------------------------------------------------------------- MWLD
+        void ParseSona(int start, int end)
+        {
+            // runs of capital letters / digits / '_' (NUL separated): one per STAO prototype
+            List<string> names = new List<string>(); StringBuilder sb = new StringBuilder();
+            for (int q = start; q <= end; q++)
+            {
+                char c = q < end ? (char)d[q] : '\\0';
+                if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') sb.Append(c);
+                else { if (sb.Length >= 3 && sb[0] >= 'A' && sb[0] <= 'Z') names.Add(sb.ToString()); sb.Length = 0; }
+            }
+            SonaNames = names.ToArray();
+        }
+        void ParseLigt(int start, int end)
+        {
+            // u32 nlights, u32 0, u32 nvalues; nlights x 32: s32 x,y,z, u8 r,g,b,a, u32 flags, 12 bytes 0; then nvalues x 8
+            int n = U32(start); if (n < 0 || n > 4096) return;
+            List<int> pos = new List<int>(), col = new List<int>();
+            for (int i = 0; i < n; i++)
+            {
+                int q = start + 12 + 32 * i; if (q + 32 > end) break;
+                pos.Add(U32(q)); pos.Add(U32(q + 4)); pos.Add(U32(q + 8));
+                for (int k = 0; k < 4; k++) col.Add(BigEndian ? d[q + 12 + k] : d[q + 15 - k]);
+            }
+            LightRaw = pos.ToArray(); LightColors = col.ToArray();
+        }
         Gm ParseMwld(int o, int end)
         {
             int nfaces = U32(o), nverts = U32(o + 4), ngroups = U32(o + 12);
@@ -1113,16 +1151,26 @@ namespace CodeK
             {
                 m.Source = \"generic\";
                 for (int i = 0; i < nverts; i++) m.Add(vp[i], vuv[i], vc[i], null);
+                List<int[]> colT = new List<int[]>();
                 for (int gi = 0; gi < groups.Count; gi++)
                 {
                     int[] g = groups[gi]; int gt0 = m.T.Count;
                     for (int k = g[1]; k < g[1] + g[2]; k++)
                     {
                         int[] f = faces[k]; int vb = g[0];
-                        if (f[3] != 0xFFFF && f[0] + vb < nverts && f[1] + vb < nverts && f[2] + vb < nverts)   // 0xFFFF = collision only
-                            m.T.Add(new int[] { f[0] + vb, f[1] + vb, f[2] + vb, f[3] });
+                        if (f[0] + vb >= nverts || f[1] + vb >= nverts || f[2] + vb >= nverts) continue;
+                        if (f[3] != 0xFFFF) m.T.Add(new int[] { f[0] + vb, f[1] + vb, f[2] + vb, f[3] });
+                        else colT.Add(new int[] { f[0] + vb, f[1] + vb, f[2] + vb, 0, gi });   // 0xFFFF = collision only
                     }
                     TriSets.Tag(m.T, gt0, gi);
+                }
+                if (colT.Count > 0)
+                {
+                    // collision-only faces as their own mesh (imported with the VOX1 / collision option)
+                    Gm cm = new Gm(); cm.Name = m.Name + \"_collision\"; cm.Kind = \"collision\"; cm.Scale = m.Scale; cm.Source = \"generic\";
+                    cm.P = new List<int[]>(m.P); cm.UV = new List<double[]>(m.UV); cm.C = new List<int[]>(m.C);
+                    cm.N = new List<double[]>(m.N); cm.T = colT;
+                    Collision = cm;
                 }
                 if (Platform == 4 && groups.Count == 1)
                 {
@@ -1859,7 +1907,41 @@ fn CodeK_M3 arr b = (
     matrix3 [arr[o+1], arr[o+2], arr[o+3]] [arr[o+4], arr[o+5], arr[o+6]] [arr[o+7], arr[o+8], arr[o+9]] [arr[o+10], arr[o+11], arr[o+12]]
 )
 
-fn CodeK_BuildBones md parentNode unitScale = (
+fn CodeK_WireBone tm childLocals sz = (
+    -- yellow wire bone: a non-renderable spline octahedron from the joint to each child (a small
+    -- diamond on end bones). Shapes draw as wire in shaded viewports and Skin takes any node as a bone.
+    local sp = SplineShape pos:[0,0,0]
+    local segs = #()
+    local targets = if childLocals.count > 0 then childLocals else #([sz, 0, 0])
+    for d in targets do (
+        local L = length d
+        if L < 1e-6 do continue
+        local ax = d / L
+        local up = if abs ax.z < 0.9 then [0,0,1] else [1,0,0]
+        local u = normalize (cross ax up)
+        local v = cross ax u
+        local r = amin #(L * 0.1, sz * 0.5)
+        local mid = ax * (L * 0.15)
+        local ring = #(mid + u * r, mid + v * r, mid - u * r, mid - v * r)
+        for k = 1 to 4 do (
+            append segs #([0,0,0], ring[k])
+            append segs #(ring[k], d)
+            append segs #(ring[k], ring[if k == 4 then 1 else k + 1])
+        )
+    )
+    for sg in segs do (
+        local si = addNewSpline sp
+        addKnot sp si #corner #line sg[1]
+        addKnot sp si #corner #line sg[2]
+    )
+    updateShape sp
+    sp.transform = tm                              -- knots were placed in the joint's local space
+    sp.render_renderable = false
+    sp.wirecolor = color 255 255 0
+    sp
+)
+
+fn CodeK_BuildBones md parentNode unitScale wireBones:false = (
     local nb = md.BoneCount
     -- MaxScript names ignore case: a bind array called "B" would be overwritten by the loop counter "b"
     local parentIdx = md.BoneParents
@@ -1869,6 +1951,13 @@ fn CodeK_BuildBones md parentNode unitScale = (
     local sz = 0.06 * unitScale
     for b = 1 to nb do (
         local tm = CodeK_M3 bindArr b
+        if wireBones do (
+            local kids = for c = 1 to nb where parentIdx[c] == b - 1 collect ((CodeK_M3 bindArr c).row4 * (inverse tm))
+            local wb = CodeK_WireBone tm kids sz
+            wb.name = names[b]
+            append bones wb
+            continue
+        )
         -- length: distance to the first child, else a small default
         local len = sz
         for c = 1 to nb do if parentIdx[c] == b - 1 do (len = amax #(sz * 0.5, distance tm.row4 (CodeK_M3 bindArr c).row4); exit)
@@ -2031,7 +2120,63 @@ fn CodeK_SplitFaces md splitMode = (
     for j = 1 to ids.count collect #(tag + (formattedPrint ids[j] format:"02d"), lists[j])
 )
 
-fn CodeK_Import levelPath tinPath gfxPath unitScale doWorld doDyn doTex doColors doNormals doSkin:true doCull:true splitMode:2 packs:undefined = (
+fn CodeK_ImportChunks sc root unitScale doStao doSona doVox doLigt doEngd = (
+    -- level chunks besides MWLD / DYNO. LIGT and STAO positions are stored as read: how they map onto the
+    -- world is not solved yet, so nothing is placed by guesswork (lights stand in a row, prototypes at the root)
+    local made = #()
+    local names = sc.SonaNames
+    if doSona do (
+        local txt = ""
+        for i = 1 to names.count do txt += (if i > 1 then ";" else "") + names[i]
+        setUserProp root "codek_sona" txt
+        format "Code K-On!: SONA (% names): %\n" names.count txt
+    )
+    local sc5 = sc.StaoCounts
+    if doStao and sc5.count == 5 and sc5[4] > 0 do (
+        setUserProp root "codek_stao" ("faces " + sc5[1] as string + ", vertices " + sc5[2] as string + ", prototypes " + sc5[4] as string + ", instances " + sc5[5] as string)
+        local grp = Dummy name:"STAO_prototypes" boxsize:([1,1,1] * 0.2 * unitScale)
+        grp.parent = root
+        append made grp
+        for i = 1 to sc5[4] do (
+            local nm = if doSona and i <= names.count then names[i] else ("STAO_proto_" + (formattedPrint (i - 1) format:"02d"))
+            local pt = Point name:nm size:(0.1 * unitScale) box:true cross:false centermarker:false
+            pt.parent = grp; pt.wirecolor = color 255 150 0; pt.renderable = false
+            setUserProp pt "codek_stao_prototype" (i - 1)
+            setUserProp pt "codek_note" "STAO prototype; its geometry and placement are not decoded yet"
+            append made pt
+        )
+    )
+    if doVox do (
+        local vh = sc.VoxHeader
+        if vh.count == 4 do setUserProp root "codek_vox1" (vh[1] as string + "," + vh[2] as string + "," + vh[3] as string + "," + vh[4] as string)
+    )
+    local lc = sc.LightColors
+    local lp = sc.LightRaw
+    if doLigt and lc.count >= 4 do (
+        local grp = Dummy name:"LIGT_lights" boxsize:([1,1,1] * 0.2 * unitScale)
+        grp.parent = root
+        append made grp
+        for i = 1 to lc.count / 4 do (
+            local o = (i - 1) * 4
+            local lt = Omnilight name:("LIGT_light_" + (formattedPrint (i - 1) format:"02d")) rgb:(color lc[o+1] lc[o+2] lc[o+3])
+            lt.on = false                          -- off until placement is known; switch on to use the colour
+            lt.parent = grp
+            lt.pos = grp.pos + [(i - 1) * 0.5 * unitScale, 0, 0]
+            setUserProp lt "codek_alpha" lc[o+4]
+            setUserProp lt "codek_raw_position" (lp[(i-1)*3+1] as string + "," + lp[(i-1)*3+2] as string + "," + lp[(i-1)*3+3] as string)
+            append made lt
+        )
+    )
+    local ec = sc.EngdColor
+    if doEngd and ec.count == 4 do (
+        ambientColor = color ec[1] ec[2] ec[3]
+        setUserProp root "codek_engd" (ec[1] as string + "," + ec[2] as string + "," + ec[3] as string + "," + ec[4] as string)
+        format "Code K-On!: ENGD colour % set as the scene ambient colour\n" ambientColor
+    )
+    made
+)
+
+fn CodeK_Import levelPath tinPath gfxPath unitScale doWorld doDyn doTex doColors doNormals doSkin:true doCull:true splitMode:2 packs:undefined wireBones:false doStao:false doSona:false doVox:false doLigt:false doEngd:false = (
     local fac = CodeK_Init()
     if fac == undefined do return undefined
     -- packs: array of K-On! (Ninja FMDX) .bin paths loaded together as one character
@@ -2057,12 +2202,16 @@ fn CodeK_Import levelPath tinPath gfxPath unitScale doWorld doDyn doTex doColors
     with redraw off (
         for mi = 1 to sc.Meshes.count do (
             local md = sc.Meshes[mi]
-            if (md.Kind == "world" and doWorld) or (md.Kind == "dynamic" and doDyn) do (
+            if (md.Kind == "world" and doWorld) or (md.Kind == "dynamic" and doDyn) or (md.Kind == "collision" and doVox) do (
                 local pieces = #()
                 for part in (CodeK_SplitFaces md splitMode) do (
                     local built = CodeK_BuildMesh md mat root doColors doNormals faceSel:part[2] suffix:part[1]
                     local obj = built[1]
                     obj.backfacecull = doCull
+                    if md.Kind == "collision" do (        -- VOX1 / collision: see-through, never rendered
+                        obj.material = undefined; obj.wirecolor = color 0 180 255
+                        obj.xray = true; obj.renderable = false; obj.backfacecull = false
+                    )
                     if md.Hidden do setUserProp obj "codek_hidden" true   -- alternate face expressions: hidden after skinning
                     append made obj
                     append pieces built
@@ -2070,7 +2219,7 @@ fn CodeK_Import levelPath tinPath gfxPath unitScale doWorld doDyn doTex doColors
                 if md.BoneCount > 0 and doSkin do (
                     local shared = md.ShareSkinOf
                     local bones = if shared >= 0 and boneSets[shared + 1] != undefined then boneSets[shared + 1] else (
-                        local bs = CodeK_BuildBones md root unitScale
+                        local bs = CodeK_BuildBones md root unitScale wireBones:wireBones
                         append CodeK_LastBones #(mi - 1, bs)
                         bs
                     )
@@ -2081,6 +2230,7 @@ fn CodeK_Import levelPath tinPath gfxPath unitScale doWorld doDyn doTex doColors
         )
     )
     for j in skinJobs do CodeK_ApplySkin j[1] j[2] j[3] j[4]
+    if packs == undefined do join made (CodeK_ImportChunks sc root unitScale doStao doSona doVox doLigt doEngd)
     for obj in made where getUserProp obj "codek_hidden" == true do hide obj
     select made
     max zoomext sel all
@@ -2110,7 +2260,7 @@ fn CodeK_MatchingHair p = (
     if hairs.count > 0 then hairs[1] else undefined
 )
 
-fn CodeK_ImportPacks packList combine unitScale doTex doColors doNormals doSkin doCull splitMode = (
+fn CodeK_ImportPacks packList combine unitScale doTex doColors doNormals doSkin doCull splitMode wireBones:false = (
     -- combine: body/std + hair (and other parts) become one character on one rig; two full characters
     -- (body or std packs) cannot share a rig, so those are imported side by side instead
     local fulls = for p in packList where CodeK_IsFullCharacter p collect p
@@ -2121,7 +2271,7 @@ fn CodeK_ImportPacks packList combine unitScale doTex doColors doNormals doSkin 
     local made = #()
     local x = 0.0
     for g in groups do (
-        local objs = CodeK_Import g[1] "" "" unitScale true true doTex doColors doNormals doSkin:doSkin doCull:doCull splitMode:splitMode packs:g
+        local objs = CodeK_Import g[1] "" "" unitScale true true doTex doColors doNormals doSkin:doSkin doCull:doCull splitMode:splitMode packs:g wireBones:wireBones
         if objs != undefined and objs.count > 0 do (
             local root = objs[1].parent
             if root != undefined and groups.count > 1 do root.pos.x = x
@@ -2146,12 +2296,18 @@ rollout CodeK_ImporterRollout "Code K-On! Importer" width:330 (
     )
     group "Options" (
         spinner spScale "Units per metre" range:[0.001, 100000, 100] type:#float
-        checkbox chkWorld "World mesh (MWLD)" checked:true across:2
-        checkbox chkDyn "Dynamic objects (DYNO)" checked:true
+        checkbox chkWorld "MWLD world mesh" checked:true across:2
+        checkbox chkDyn "DYNO objects" checked:true
+        checkbox chkStao "STAO scenery prototypes" checked:false across:2 tooltip:"One marker per static-object prototype (geometry and placement not decoded yet)"
+        checkbox chkSona "SONA names" checked:false tooltip:"Prototype names: label the STAO markers and are stored on the level root"
+        checkbox chkVox "VOX1 collision" checked:false across:2 tooltip:"Collision-only faces as a see-through, non-rendering mesh; the VOX1 grid header is stored on the level root"
+        checkbox chkLigt "LIGT lights" checked:false tooltip:"Omni lights with the game's colours, switched off and lined up (positions not decoded yet)"
+        checkbox chkEngd "ENGD ambient colour" checked:false tooltip:"Sets the scene's ambient colour to the level's ENGD colour"
         checkbox chkTex "Decode textures" checked:true across:2
         checkbox chkCol "Vertex colours" checked:true
         checkbox chkNrm "Explicit game normals" checked:false across:2
-        checkbox chkSkin "Bones + Skin" checked:true
+        checkbox chkSkin "Bones + Skin" checked:true across:2
+        checkbox chkWireBones "Yellow wire bones" checked:true tooltip:"Draw bones as yellow wire octahedrons (non-renderable shapes, always wireframe); off = standard 3ds Max Bone objects"
         checkbox chkCull "Backface culling" checked:true tooltip:"Draw only front faces, as the games do (materials single-sided, viewport culling on)"
         dropdownlist ddSplit "Split objects" items:#("Off (one object per mesh)", "By material", "By triangle set (game draw batches)") selection:2 tooltip:"Break each mesh into one object per material, or per triangle set (world group, display list, mesh set)"
     )
@@ -2220,7 +2376,7 @@ rollout CodeK_ImporterRollout "Code K-On! Importer" width:330 (
     on btnImportPacks pressed do (
         if packPaths.count == 0 then messageBox "Add one or more K-On! .bin packs first." title:"Code K-On!"
         else (
-            CodeK_ImportPacks packPaths chkCombine.checked spScale.value chkTex.checked chkCol.checked chkNrm.checked chkSkin.checked chkCull.checked ddSplit.selection
+            CodeK_ImportPacks packPaths chkCombine.checked spScale.value chkTex.checked chkCol.checked chkNrm.checked chkSkin.checked chkCull.checked ddSplit.selection wireBones:chkWireBones.checked
             lbClips.items = #()
             lblClips.text = "K-On! packs carry no animation clips."
         )
@@ -2228,7 +2384,7 @@ rollout CodeK_ImporterRollout "Code K-On! Importer" width:330 (
     on btnImport pressed do (
         if not doesFileExist edLevel.text then messageBox "Pick a level file first." title:"Code K-On!"
         else (
-            CodeK_Import edLevel.text edTin.text edGfx.text spScale.value chkWorld.checked chkDyn.checked chkTex.checked chkCol.checked chkNrm.checked doSkin:chkSkin.checked doCull:chkCull.checked splitMode:ddSplit.selection
+            CodeK_Import edLevel.text edTin.text edGfx.text spScale.value chkWorld.checked chkDyn.checked chkTex.checked chkCol.checked chkNrm.checked doSkin:chkSkin.checked doCull:chkCull.checked splitMode:ddSplit.selection wireBones:chkWireBones.checked doStao:chkStao.checked doSona:chkSona.checked doVox:chkVox.checked doLigt:chkLigt.checked doEngd:chkEngd.checked
             if CodeK_LastBones.count > 0 then (
                 local md0 = CodeK_LastScene.Meshes[CodeK_LastBones[1][1] + 1]
                 lbClips.items = for i = 1 to md0.ClipNames.count collect (md0.ClipNames[i] + "  (" + (md0.ClipFrames[i] as string) + " f)")
