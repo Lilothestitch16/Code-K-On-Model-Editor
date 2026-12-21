@@ -1,4 +1,4 @@
-// Code K-On! exporters: glTF / GLB / FBX (binary 7.4) / DAE / SMD / OBJ + ZIP packer.
+// Code K-On! exporters: glTF / GLB / FBX (binary 7.4) / DAE / SMD / OBJ / BRRES (MDL0 v9) + ZIP packer.
 // pngEncode(rgba, w, h) -> Promise<Uint8Array> is supplied by the host (canvas in browsers).
 (function (G) {
 'use strict';
@@ -143,7 +143,8 @@ async function gltf(scene, png, binary) {
     } else { gl.nodes.push({ name: x.name, mesh: gl.meshes.length - 1 }); gl.scenes[0].nodes.push(gl.nodes.length - 1); }
   }
   if (animMap.size) gl.animations = [...animMap.values()];
-  for (const k of ['textures', 'images', 'materials', 'samplers']) if (!gl[k].length || (k === 'samplers' && !gl.textures.length)) delete gl[k];
+  const hasTex = gl.textures.length > 0;   // read before 'textures' may be deleted (untextured scenes)
+  for (const k of ['textures', 'images', 'materials', 'samplers']) if (!gl[k].length || (k === 'samplers' && !hasTex)) delete gl[k];
   const pad = (4 - len % 4) % 4; if (pad) { chunks.push(new Uint8Array(pad)); len += pad; }
   const bin = concat(chunks);
   gl.bufferViews = views; gl.accessors = accs;
@@ -490,6 +491,481 @@ function zip(files) {
 }
 function concat(arrs) { let n = 0; for (const a of arrs) n += a.length; const o = new Uint8Array(n); let p = 0; for (const a of arrs) { o.set(a, p); p += a.length; } return o; }
 
+
+// ------------------------------------------------------------------ BRRES (MDL0 v9 + TEX0 v1), Wii / Brawl-era NW4R
+// Layouts follow BrawlCrate (BrawlLib/SSBB/Types) and abmatt (brres/lib/packing). Big-endian throughout.
+// One MDL0 named after the scene: bone 0 is a root, each rig's bones hang under it (recovered Biped names);
+// one object per mesh x material (float arrays, u16 indices); single-bone objects are bound to that bone
+// (vertices in bone space), skinned objects use bone nodes + envelope nodes (NodeMix) with draw batches of
+// up to 10 matrices. Materials: one TEV stage (texture x vertex colour), lighting off (the game's colours
+// are baked), alpha test / blend from the texture's alpha, cull back unless double-sided. Units: metres.
+class BEW {
+  constructor() { this.b = new Uint8Array(1 << 16); this.n = 0; this.names = []; }
+  room(k) { if (this.n + k > this.b.length) { let L = this.b.length; while (this.n + k > L) L *= 2; const nb = new Uint8Array(L); nb.set(this.b.subarray(0, this.n)); this.b = nb; } }
+  get dv() { return new DataView(this.b.buffer, 0, this.b.length); }
+  u8(v) { this.room(1); this.b[this.n++] = v & 255; }
+  u16(v) { this.room(2); this.dv.setUint16(this.n, v & 0xFFFF); this.n += 2; }
+  s16(v) { this.room(2); this.dv.setInt16(this.n, v); this.n += 2; }
+  u32(v) { this.room(4); this.dv.setUint32(this.n, v >>> 0); this.n += 4; }
+  s32(v) { this.room(4); this.dv.setInt32(this.n, v | 0); this.n += 4; }
+  f32(v) { this.room(4); this.dv.setFloat32(this.n, v); this.n += 4; }
+  zero(k) { this.room(k); this.b.fill(0, this.n, this.n + k); this.n += k; }
+  align(a) { const r = this.n % a; if (r) this.zero(a - r); }
+  put32(at, v) { this.dv.setUint32(at, v >>> 0); }
+  puts32(at, v) { this.dv.setInt32(at, v | 0); }
+  name(base, str) { this.names.push({ at: this.n, base, str }); this.u32(0); }   // offset (from base) to the string's characters
+  bp(reg, v) { this.u8(0x61); this.u32(((reg & 255) << 24) | (v & 0xFFFFFF)); }
+  cp(reg, v) { this.u8(0x08); this.u8(reg); this.u32(v); }
+  xf(addr, v) { this.u8(0x10); this.u16(0); this.u16(addr); this.u32(v); }
+  strings() {   // length-prefixed table at the end; sorted like abmatt
+    const uniq = [...new Set(this.names.map(x => x.str))].sort(), at = new Map();
+    for (const s of uniq) { this.align(4); const bytes = enc.encode(s); this.u32(bytes.length); at.set(s, this.n); this.room(bytes.length + 1); this.b.set(bytes, this.n); this.n += bytes.length; this.u8(0); }
+    for (const r of this.names) this.puts32(r.at, at.get(r.str) - r.base);
+  }
+  bytes() { return this.b.slice(0, this.n); }
+}
+// index group (ResDic): entry 0 is the root of a Patricia tree over the names' bits (Wiimm / abmatt algorithm)
+function dicEntries(names) {
+  const E = [{ idx: 0, name: new Uint8Array(0), id: 0xFFFF, left: 0, right: 0 }, ...names.map((n, i) => ({ idx: i + 1, name: enc.encode(n), id: 0xFFFF, left: 0, right: 0 }))];
+  const hb = v => { let i = 7, s = 0x80; while (s && !(v & s)) { i--; s >>= 1; } return i; };
+  const calcId = (e, obj) => {
+    let ol = obj.length, sl = e.name.length;
+    if (ol < sl) e.id = ((sl - 1) << 3) | hb(e.name[sl - 1]);
+    else while (sl > 0) { sl--; const ch = obj[sl] ^ e.name[sl]; if (ch) { e.id = (sl << 3) | hb(ch); break; } }
+  };
+  const bit = (e, id) => { const k = id >> 3; return k < e.name.length ? (e.name[k] >> (id & 7)) & 1 : 0; };
+  for (const e of E) {
+    calcId(e, new Uint8Array(0)); e.left = e.right = e.idx;
+    let prev = E[0], cur = E[E[0].left], isRight = false;
+    while (e.id <= cur.id && cur.id < prev.id) {
+      if (e.id === cur.id) {
+        calcId(e, cur.name);
+        if (bit(cur, e.id)) { e.left = e.idx; e.right = cur.idx; } else { e.left = cur.idx; e.right = e.idx; }
+      }
+      prev = cur; isRight = !!bit(e, cur.id);
+      cur = isRight ? E[cur.right] : E[cur.left];
+    }
+    if (cur.name.length === e.name.length && bit(cur, e.id)) e.right = cur.idx; else e.left = cur.idx;
+    if (isRight) prev.right = e.idx; else prev.left = e.idx;
+  }
+  return E;
+}
+// writes a group; returns { at, set(i, absOffset) } to fill entry i's data offset later
+function writeDic(w, names) {
+  const at = w.n, E = dicEntries(names);
+  w.u32(8 + 16 * E.length); w.u32(names.length);
+  const slots = [];
+  for (const e of E) {
+    w.u16(e.id); w.u16(0); w.u16(e.left); w.u16(e.right);
+    if (e.idx === 0) w.u32(0); else w.name(at, names[e.idx - 1]);
+    slots.push(w.n); w.u32(0);
+  }
+  return { at, set: (i, abs) => w.puts32(slots[i + 1], abs - at) };
+}
+function rgba8Tex(t) {   // GX RGBA8: 4x4 tiles, 32 bytes AR then 32 bytes GB
+  const W = (t.width + 3) & ~3, H = (t.height + 3) & ~3, out = new Uint8Array(W * H * 4); let o = 0;
+  for (let ty = 0; ty < H; ty += 4) for (let tx = 0; tx < W; tx += 4) {
+    const px = [];
+    for (let y = 0; y < 4; y++) for (let x = 0; x < 4; x++) {
+      const sx = Math.min(tx + x, t.width - 1), sy = Math.min(ty + y, t.height - 1), i = (sy * t.width + sx) * 4;
+      px.push([t.rgba[i], t.rgba[i + 1], t.rgba[i + 2], t.rgba[i + 3]]);
+    }
+    for (const p of px) { out[o++] = p[3]; out[o++] = p[0]; }
+    for (const p of px) { out[o++] = p[1]; out[o++] = p[2]; }
+  }
+  return out;
+}
+const m3x4 = M => [M[0], M[1], M[2], M[3], M[4], M[5], M[6], M[7], M[8], M[9], M[10], M[11]];
+const xform = (M, p) => [M[0] * p[0] + M[1] * p[1] + M[2] * p[2] + M[3], M[4] * p[0] + M[5] * p[1] + M[6] * p[2] + M[7], M[8] * p[0] + M[9] * p[1] + M[10] * p[2] + M[11]];
+const xrot = (M, n) => { const v = [M[0] * n[0] + M[1] * n[1] + M[2] * n[2], M[4] * n[0] + M[5] * n[1] + M[6] * n[2], M[8] * n[0] + M[9] * n[1] + M[10] * n[2]], l = Math.hypot(...v) || 1; return v.map(c => c / l); };
+const I4 = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+
+function brresModel(scene) {
+  const SK = G.CodeK.SK, { meshes, mats } = build(scene);
+  const safe = s => String(s).replace(/[^\x20-\x7E]/g, '_');
+  // ---- bones: 0 = root, then each rig (shared rigs once)
+  const bones = [{ name: safe(scene.name) + '_Root', parent: -1, t: [0, 0, 0], r: [0, 0, 0], world: I4, inv: I4 }];
+  const rigBase = new Map();
+  for (const x of meshes) if (x.skin && !rigBase.has(x.skin.rig)) {
+    const sk = x.skin, base = bones.length; rigBase.set(sk.rig, base);
+    sk.names.forEach((nm, b) => {
+      const L = localMat(sk.bind_t[b], sk.bind_q[b]), e = smdEuler(L).map(a => a * 180 / Math.PI);
+      bones.push({ name: safe(nm), parent: sk.parents[b] < 0 ? 0 : base + sk.parents[b], t: sk.bind_t[b], r: e, world: sk.bind_world[b], inv: sk.inv_bind[b] });
+    });
+  }
+  const nb = bones.length;
+  // ---- envelopes, objects
+  const envKey = new Map(), envs = [];
+  const nodeOf = inf => {
+    if (inf.length === 1) return inf[0][0];
+    const k = inf.map(([b, v]) => b + ':' + v.toFixed(6)).join('|');
+    if (!envKey.has(k)) { envKey.set(k, nb + envs.length); envs.push(inf); }
+    return envKey.get(k);
+  };
+  const objects = [], usedNames = new Set();
+  const uname = s => { let n = safe(s), k = 1; while (usedNames.has(n)) n = safe(s) + '_' + (++k); usedNames.add(n); return n; };
+  for (const x of meshes) {
+    const base = x.skin ? rigBase.get(x.skin.rig) : 0;
+    const infOf = i => {
+      if (!x.skin) return [[0, 1]];
+      const l = []; x.skin.joints[i].forEach((j, q) => { const v = x.skin.weights[i][q]; if (v > 1e-5) l.push([base + j, v]); });
+      if (!l.length) return [[base, 1]];
+      const tot = l.reduce((a, c) => a + c[1], 0); l.forEach(c => { c[1] /= tot; }); l.sort((a, b) => a[0] - b[0]);
+      return l;
+    };
+    const nodeV = x.P.map((_, i) => nodeOf(infOf(i)));
+    for (const g of x.groups) {
+      const tris = []; for (let k = 0; k < g.idx.length; k += 3) tris.push([g.idx[k], g.idx[k + 2], g.idx[k + 1]]);   // back to the game's clockwise fronts
+      // split by 65535 vertices per object
+      let chunk = [], seen = new Set();
+      const flush = () => { if (chunk.length) objects.push({ x, mat: g, tris: chunk, nodeV }); chunk = []; seen = new Set(); };
+      for (const t of tris) {
+        const add = t.filter(v => !seen.has(v)).length;
+        if (seen.size + add > 65000) flush();
+        t.forEach(v => seen.add(v)); chunk.push(t);
+      }
+      flush();
+    }
+  }
+  for (const o of objects) o.name = uname(o.x.name + '_' + o.mat.name);
+  const matList = mats.map(m => {
+    const t = m.texture !== null && m.texture !== undefined ? scene.textures[m.texture] : null;
+    let alpha = 'opaque';
+    if (t) {   // same rule as the editor's view: soft alpha blends, anything else is cut out at 0.25
+      let lo = 0, mid = 0; for (let i = 3; i < t.rgba.length; i += 4) { if (t.rgba[i] < 255) lo++; if (t.rgba[i] > 0 && t.rgba[i] < 240) mid++; }
+      alpha = mid > t.rgba.length / 4 * 0.05 ? 'blend' : lo ? 'test' : 'opaque'; }
+    return { id: m.id, name: safe(m.name), tex: t ? safe(t.name) : null, texIndex: m.texture, alpha, cull: (scene.cull !== false || m.single) ? 2 : 0 };
+  });
+  const matIndex = new Map(matList.map((m, i) => [m.id, i]));
+  objects.forEach(o => { o.mi = matIndex.get(mats.find(m => m.name === o.mat.name).id); });
+  // ---- per-object vertex data
+  let facepoints = 0, faces = 0; const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+  for (const o of objects) {
+    const x = o.x, used = [], remap = new Map();
+    for (const t of o.tris) for (const v of t) if (!remap.has(v)) { remap.set(v, used.length); used.push(v); }
+    const nodes = new Set(used.map(v => o.nodeV[v]));
+    o.single = nodes.size === 1 && [...nodes][0] < nb ? [...nodes][0] : -1;
+    o.P = []; o.N = []; o.C = []; o.UV = [];
+    for (const v of used) {
+      const node = o.nodeV[v], p = x.P[v], n = x.N[v];
+      for (let k = 0; k < 3; k++) { lo[k] = Math.min(lo[k], p[k]); hi[k] = Math.max(hi[k], p[k]); }
+      if (node < nb) { o.P.push(xform(bones[node].inv, p)); o.N.push(xrot(bones[node].inv, n)); }   // bone space
+      else { o.P.push(p); o.N.push(n); }                                                           // envelope: model space
+      const c = x.C[v] || [255, 255, 255, 255]; o.C.push([c[0], c[1], c[2], c[3] === undefined ? 255 : c[3]]);
+      o.UV.push(x.UV[v]);
+    }
+    o.remap = remap; o.used = used;
+    facepoints += o.tris.length * 3; faces += o.tris.length;
+  }
+  const weighted = objects.some(o => o.single < 0);
+  // ---- write MDL0
+  const w = new BEW(), mdl = 0, name = safe(scene.name);
+  w.u32(0x4D444C30); w.u32(0); w.u32(9); w.s32(0);           // 'MDL0', size, version 9, brres offset (patched)
+  const secAt = w.n; w.zero(11 * 4); w.name(mdl, name);
+  // props
+  const props = w.n;
+  w.u32(0x40); w.s32(mdl - props); w.u32(0); w.u32(0); w.u32(facepoints); w.u32(faces); w.u32(0); w.u32(nb + envs.length);
+  w.u8(weighted ? 1 : 0); w.u8(0); w.u8(0); w.u8(0); w.u32(0x40);
+  for (const v of [...lo, ...hi]) w.f32(isFinite(v) ? v : 0);
+  w.u32(nb + envs.length); for (let i = 0; i < nb; i++) w.s32(i); for (let i = 0; i < envs.length; i++) w.s32(-1);
+  w.align(4);
+  const sec = (i, abs) => w.put32(secAt + 4 * i, abs - mdl);
+  // definitions content
+  const defNames = ['NodeTree'];
+  const boneUsed = new Set(); envs.forEach(e => e.forEach(([b]) => boneUsed.add(b)));
+  if (envs.length) defNames.push('NodeMix');
+  const opa = objects.map((o, i) => ({ o, i })).filter(e => matList[e.o.mi].alpha !== 'blend');
+  const xlu = objects.map((o, i) => ({ o, i })).filter(e => matList[e.o.mi].alpha === 'blend');
+  if (opa.length) defNames.push('DrawOpa');
+  if (xlu.length) defNames.push('DrawXlu');
+  const texNames = [...new Set(matList.filter(m => m.tex).map(m => m.tex))];
+  sec(0, w.n); const gDef = writeDic(w, defNames);
+  sec(1, w.n); const gBone = writeDic(w, bones.map(b => b.name));
+  sec(2, w.n); const gVtx = writeDic(w, objects.map(o => o.name));
+  sec(3, w.n); const gNrm = writeDic(w, objects.map(o => o.name));
+  sec(4, w.n); const gClr = writeDic(w, objects.map(o => o.name));
+  sec(5, w.n); const gUV = writeDic(w, objects.map(o => o.name));
+  sec(6, w.n); const gMat = writeDic(w, matList.map(m => m.name));
+  sec(7, w.n); const gShd = writeDic(w, matList.map(m => m.name));
+  sec(8, w.n); const gObj = writeDic(w, objects.map(o => o.name));
+  let gTex = null; if (texNames.length) { sec(9, w.n); gTex = writeDic(w, texNames); }
+  // texture links: count, then (material offset, layer offset) per user, relative to the link
+  const linkAt = new Map(), linkSlots = new Map();
+  texNames.forEach((tn, i) => {
+    const users = matList.filter(m => m.tex === tn).length;
+    gTex.set(i, w.n); linkAt.set(tn, w.n); w.u32(users); const sl = []; for (let k = 0; k < users; k++) { sl.push(w.n); w.zero(8); } linkSlots.set(tn, sl);
+  });
+  // definitions
+  let di = 0;
+  gDef.set(di++, w.n);
+  bones.forEach((b, i) => { w.u8(2); w.u16(i); w.u16(b.parent < 0 ? 0 : b.parent); }); w.u8(1);
+  if (envs.length) {
+    gDef.set(di++, w.n);
+    for (let b = 0; b < nb; b++) if (boneUsed.has(b)) { w.u8(5); w.u16(b); w.u16(b); }
+    envs.forEach((e, k) => { w.u8(3); w.u16(nb + k); w.u8(e.length); for (const [b, v] of e) { w.u16(b); w.f32(v); } });
+    w.u8(1);
+  }
+  const drawList = list => { gDef.set(di++, w.n); list.sort((a, b) => a.o.mi - b.o.mi).forEach(e => { w.u8(4); w.u16(e.o.mi); w.u16(e.i); w.u16(0); w.u8(0); }); w.u8(1); };
+  if (opa.length) drawList(opa);
+  if (xlu.length) drawList(xlu);
+  w.align(4);
+  // bones (0xD0 each); child / sibling links filled after
+  const boneAt = [];
+  const geoBones = new Set([0, ...objects.filter(o => o.single >= 0).map(o => o.single)]);
+  bones.forEach((b, i) => {
+    const at = w.n; boneAt.push(at); gBone.set(i, at);
+    const zt = b.t.every(v => Math.abs(v) < 1e-7), zr = b.r.every(v => Math.abs(v) < 1e-7);
+    const flags = (zt ? 2 : 0) | (zr ? 4 : 0) | 8 | 16 | (zt && zr ? 1 : 0) | 0x100 | (geoBones.has(i) ? 0x200 : 0);
+    w.u32(0xD0); w.s32(mdl - at); w.name(at, b.name); w.u32(i); w.u32(i); w.u32(flags); w.u32(0); w.u32(0);
+    w.f32(1); w.f32(1); w.f32(1); b.r.forEach(v => w.f32(v)); b.t.forEach(v => w.f32(v));
+    w.zero(24);                          // bounds
+    w.zero(16);                          // parent, child, next, prev (patched)
+    w.u32(0);                            // user data
+    m3x4(b.world).forEach(v => w.f32(v)); m3x4(b.inv).forEach(v => w.f32(v));
+  });
+  bones.forEach((b, i) => {
+    const at = boneAt[i];
+    if (b.parent >= 0) w.puts32(at + 0x5C, boneAt[b.parent] - at);
+    const kids = bones.map((c, k) => c.parent === i ? k : -1).filter(k => k >= 0);
+    if (kids.length) w.puts32(at + 0x60, boneAt[kids[0]] - at);
+    const sib = b.parent >= 0 ? bones.map((c, k) => c.parent === b.parent ? k : -1).filter(k => k >= 0) : [i];
+    const si = sib.indexOf(i);
+    if (si >= 0 && si + 1 < sib.length) w.puts32(at + 0x64, boneAt[sib[si + 1]] - at);
+    if (si > 0) w.puts32(at + 0x68, boneAt[sib[si - 1]] - at);
+  });
+  // materials
+  const matAt = [], shaderSlot = [];
+  matList.forEach((m, i) => {
+    w.align(0x20); const at = w.n; matAt.push(at); gMat.set(i, at);
+    const nt = m.tex ? 1 : 0;
+    w.u32(0); w.s32(mdl - at); w.name(at, m.name); w.u32(i); w.u32(m.alpha === 'blend' ? 0x80000000 : 0);
+    w.u8(nt); w.u8(1); w.u8(1); w.u8(0); w.u32(m.cull);
+    w.u8(m.alpha === 'opaque' ? 1 : 0); w.u8(0); w.u8(0); w.u8(0);     // depth test before texture, light set, fog set
+    w.u32(0); w.u32(0xFFFFFFFF);                                         // indirect methods, normal-map lights
+    shaderSlot.push(w.n); w.u32(0); w.u32(nt);
+    const refField = w.n; w.u32(0); w.u32(0); const dlField = w.n; w.u32(0);
+    w.zero(0x1A4 - (w.n - at));                                          // texture object area (runtime)
+    w.u32(nt ? 0xF : 0); w.u32(0);                                       // layer flags, texture matrix mode
+    for (let k = 0; k < 8; k++) { w.f32(1); w.f32(1); w.f32(0); w.f32(0); w.f32(0); }
+    for (let k = 0; k < 8; k++) { w.u8(0xFF); w.u8(0xFF); w.u8(0); w.u8(1); [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0].forEach(v => w.f32(v)); }
+    // light channel 0: colour and alpha from the vertex colours, lighting off; channel 1 unused
+    w.u32(0x3F); w.u32(0xFFFFFFFF); w.u32(0); w.u32(1); w.u32(1);
+    w.u32(0x0F); w.u32(0x000000FF); w.u32(0); w.u32(0); w.u32(0);
+    if (nt) {
+      w.put32(refField, w.n - at);
+      const lay = w.n, sl = linkSlots.get(m.tex).shift(), la = linkAt.get(m.tex);
+      w.puts32(sl, at - la); w.puts32(sl + 4, lay - la);
+      w.name(lay, m.tex); w.zero(12); w.u32(0); w.u32(0); w.u32(1); w.u32(1); w.u32(1); w.u32(1); w.f32(0); w.u32(0); w.u8(0); w.u8(0); w.u16(0);
+    }
+    w.align(0x20); w.put32(dlField, w.n - at);
+    const dl = w.n;
+    // mode block
+    const acmp = m.alpha === 'test' ? (0x40 | (6 << 16) | (7 << 19)) : (7 << 16) | (7 << 19);   // alpha >= 64 (and always)
+    w.bp(0xF3, acmp); w.bp(0x40, m.alpha === 'blend' ? 0x07 : 0x17); w.bp(0xFE, 0xFFE3);
+    w.bp(0x41, m.alpha === 'blend' ? 0x34A1 : 0x34A0); w.bp(0x42, 0); w.zero(7);
+    // TEV colour registers 1-3 (L once, H three times), then konstant colours 0-3
+    for (let r = 1; r <= 3; r++) { w.bp(0xE0 + 2 * r, 0); for (let k = 0; k < 3; k++) w.bp(0xE1 + 2 * r, 0); }
+    w.zero(4);
+    for (let r = 0; r < 4; r++) { w.bp(0xE0 + 2 * r, 1 << 23); w.bp(0xE1 + 2 * r, 1 << 23); }
+    w.zero(24);
+    // indirect block
+    w.bp(0x25, 0); w.bp(0x26, 0); w.zero(45); w.zero(9);
+    // texture coordinate generation
+    const tg = w.n;
+    if (nt) { w.xf(0x1040, (5 << 7) | (5 << 12) | (2 << 15)); w.xf(0x1050, 0); }
+    w.zero(0xA0 - (w.n - tg));
+    if (w.n - dl !== 0x180) throw new Error('material display list size ' + (w.n - dl));
+    w.put32(at, w.n - at);
+  });
+  // shaders (0x200 each)
+  const kselSwap = [0x4, 0xE, 0x0, 0xC, 0x5, 0xD, 0xA, 0xE];
+  matList.forEach((m, i) => {
+    w.align(0x20); const at = w.n; gShd.set(i, at); w.puts32(shaderSlot[i], at - matAt[i]);
+    w.u32(0x200); w.s32(mdl - at); w.u32(i); w.u8(1); w.zero(3);
+    for (let k = 0; k < 8; k++) w.u8(k === 0 && m.tex ? 0 : 0xFF);
+    w.zero(0x20 - (w.n - at));
+    kselSwap.forEach((v, k) => { w.bp(0xFE, 0x0F); w.bp(0xF6 + k, v); });
+    w.bp(0x27, 0xFFFFFF);
+    w.zero(0x80 - (w.n - at));
+    // stage 0: colour = texture x raster (or raster), alpha likewise
+    w.bp(0xFE, 0xFFFFF0); w.bp(0xF6, (0x0C << 4) | (0x1C << 9));
+    w.bp(0x28, m.tex ? (0 | (0 << 3) | (1 << 6) | (0 << 7)) | ((7 | (7 << 3) | (7 << 7)) << 12) : (7 | (7 << 3) | (0 << 7)) | ((7 | (7 << 3) | (7 << 7)) << 12));
+    // colour: a=ZERO b=TEXC c=RASC d=ZERO (texture x vertex colour) or d=RASC alone; clamp, output to PREV
+    w.bp(0xC0, (m.tex ? ((0xF << 12) | (0x8 << 8) | (0xA << 4) | 0xF) : ((0xF << 12) | (0xF << 8) | (0xF << 4) | 0xA)) | (1 << 19));
+    w.zero(5);
+    w.bp(0xC1, m.tex ? ((7 << 13) | (4 << 10) | (5 << 7) | (7 << 4) | (1 << 19)) : ((7 << 13) | (7 << 10) | (7 << 7) | (5 << 4) | (1 << 19)));
+    w.zero(5);
+    w.bp(0x10, 0); w.align(16);
+    w.zero(0x200 - (w.n - at));
+  });
+  // objects
+  const objAt = [];
+  objects.forEach((o, i) => {
+    w.align(0x20); const at = w.n; objAt.push(at); gObj.set(i, at);
+    const wt = o.single < 0;
+    const vcdLo = (wt ? 1 : 0) | (3 << 9) | (3 << 11) | (3 << 13), vcdHi = 3;
+    const specs = 1 | (1 << 2) | (1 << 4);
+    const arr = ((1 | 2 | 4 | 0x10) << 9) | (wt ? 1 : 0);
+    w.u32(0); w.s32(mdl - at); w.s32(wt ? -1 : o.single); w.u32(vcdLo); w.u32(vcdHi); w.u32(specs);
+    const decF = w.n; w.u32(0xE0); w.u32(0x80); w.u32(0);
+    const datF = w.n; w.u32(0); w.u32(0); w.u32(0);
+    w.u32(arr); w.u32(0); w.name(at, o.name); w.u32(i); w.u32(o.tris.length * 3); w.u32(o.tris.length);
+    w.s16(i); w.s16(i); w.s16(i); w.s16(-1); w.s16(i); for (let k = 1; k < 8; k++) w.s16(-1);
+    const ntF = w.n; w.u32(0);
+    // node table: nodes the display list loads (weighted) or the single bound node
+    const nodeList = wt ? [...new Set(o.used.map(v => o.nodeV[v]))].sort((a, b) => a - b) : [];
+    w.put32(ntF, w.n - at); w.u32(nodeList.length); nodeList.forEach(n => w.u16(n));
+    w.align(0x20);
+    const dec = w.n; w.put32(decF + 8, dec - decF);
+    w.zero(10); w.cp(0x50, vcdLo); w.cp(0x60, vcdHi); w.xf(0x1008, specs); w.zero(1);
+    const uvatA = 1 | (4 << 1) | (0 << 9) | (4 << 10) | (1 << 13) | (5 << 14) | (1 << 17) | (5 << 18) | (1 << 21) | (4 << 22) | (1 << 30);
+    let uvatB = 0; for (let k = 1; k < 4; k++) uvatB |= (1 | (4 << 1)) << (9 * (k - 1)); uvatB |= (1 << 27) | (4 << 28) | (1 << 31);
+    let uvatC = 0; for (let k = 5; k < 8; k++) uvatC |= (1 | (4 << 1)) << (5 + 9 * (k - 5));
+    w.cp(0x70, uvatA >>> 0); w.cp(0x80, uvatB >>> 0); w.cp(0x90, uvatC >>> 0);
+    w.zero(0xE0 - (w.n - dec));
+    const data = w.n; w.put32(datF + 8, data - datF);
+    const vtx = (v, slot) => { const r = o.remap.get(v); if (wt) w.u8(slot.get(o.nodeV[v]) * 3); w.u16(r); w.u16(r); w.u16(r); w.u16(r); };
+    const draw = (tris, slot) => {
+      for (let s0 = 0; s0 < tris.length; s0 += 21845) {
+        const part = tris.slice(s0, s0 + 21845); w.u8(0x90); w.u16(part.length * 3);
+        for (const t of part) for (const v of t) vtx(v, slot);
+      }
+    };
+    if (!wt) draw(o.tris, null);
+    else {
+      let batch = [], set = new Set();
+      const flushB = () => {
+        if (!batch.length) return;
+        const slot = new Map([...set].map((n, k) => [n, k]));
+        for (const [n, k] of slot) { w.u8(0x20); w.u16(n); w.u16((11 << 12) | (k * 12)); }
+        for (const [n, k] of slot) { w.u8(0x28); w.u16(n); w.u16((8 << 12) | (1024 + k * 9)); }
+        draw(batch, slot); batch = []; set = new Set();
+      };
+      for (const t of o.tris) {
+        const ns = new Set([...set, ...t.map(v => o.nodeV[v])]);
+        if (ns.size > 10) flushB();
+        t.forEach(v => set.add(o.nodeV[v])); batch.push(t);
+      }
+      flushB();
+    }
+    w.align(0x20);
+    w.put32(datF, w.n - data); w.put32(datF + 4, w.n - data);
+    w.put32(at, w.n - at);
+  });
+  // vertex arrays
+  const arrHead = (g, i, o, comp, fmt, stride, count, extra) => {
+    w.align(0x20); const at = w.n; g.set(i, at);
+    w.u32(0); w.s32(mdl - at); const dF = w.n; w.u32(0); w.name(at, o.name); w.u32(i); w.u32(comp); w.u32(fmt); w.u8(0); w.u8(stride); w.u16(count);
+    if (extra) extra();
+    w.align(0x20); w.put32(dF, w.n - at); return at;
+  };
+  const bbox = (L, k) => { const a = new Array(k).fill(Infinity), b = new Array(k).fill(-Infinity); L.forEach(p => p.forEach((v, j) => { a[j] = Math.min(a[j], v); b[j] = Math.max(b[j], v); })); return [a, b]; };
+  objects.forEach((o, i) => { const at = arrHead(gVtx, i, o, 1, 4, 12, o.P.length, () => { const [a, b] = bbox(o.P, 3); [...a, ...b].forEach(v => w.f32(v)); }); o.P.forEach(p => p.forEach(v => w.f32(v))); w.align(0x20); w.put32(at, w.n - at); });
+  objects.forEach((o, i) => { const at = arrHead(gNrm, i, o, 0, 4, 12, o.N.length); o.N.forEach(p => p.forEach(v => w.f32(v))); w.align(0x20); w.put32(at, w.n - at); });
+  objects.forEach((o, i) => {
+    w.align(0x20); const at = w.n; gClr.set(i, at);
+    w.u32(0); w.s32(mdl - at); const dF = w.n; w.u32(0); w.name(at, o.name); w.u32(i); w.u32(1); w.u32(5); w.u8(4); w.u8(0); w.u16(o.C.length);
+    w.align(0x20); w.put32(dF, w.n - at); o.C.forEach(c => c.forEach(v => w.u8(v))); w.align(0x20); w.put32(at, w.n - at);
+  });
+  objects.forEach((o, i) => { const at = arrHead(gUV, i, o, 1, 4, 8, o.UV.length, () => { const [a, b] = bbox(o.UV, 2); [...a, ...b].forEach(v => w.f32(v)); }); o.UV.forEach(p => p.forEach(v => w.f32(v))); w.align(0x20); w.put32(at, w.n - at); });
+  w.align(0x20);
+  w.put32(4, w.n);
+  return { w, name, texNames, matList };
+}
+
+
+// CHR0 v4 (bone animation) per clip of the rig with the most clips; other rigs play their matching clip.
+// Rotation: Euler XYZ degrees as L4 (one float per frame, unwrapped); translation: I12 keys on every frame.
+function chr0Clips(scene, M) {
+  const { meshes } = build(scene), rigs = [], seen = new Set();
+  for (const x of meshes) if (x.skin && !seen.has(x.skin.rig)) { seen.add(x.skin.rig); rigs.push(x); }
+  if (!rigs.length) return [];
+  const main = rigs.reduce((a, b) => (b.skin.clips.length > a.skin.clips.length ? b : a));
+  const safe = s => String(s).replace(/[^\x20-\x7E]/g, '_');
+  return main.skin.clips.map(clip => {
+    const nf = Math.max(1, clip.t.length), tracks = [];
+    for (const x of rigs) {
+      const c = x === main ? clip : matchClip(x, clip.name), sk = x.skin;
+      sk.names.forEach((nm, b) => {
+        const R = [[], [], []], T = [[], [], []];
+        for (let f = 0; f < nf; f++) {
+          const L = clipLocal(sk, c, f, b), e = smdEuler(L).map(a => a * 180 / Math.PI);
+          for (let k = 0; k < 3; k++) {
+            let v = e[k];
+            if (f) { const pv = R[k][f - 1]; while (v - pv > 180) v -= 360; while (v - pv < -180) v += 360; }
+            R[k].push(v); T[k].push(L[3 + 4 * k]);
+          }
+        }
+        tracks.push({ name: safe(nm), R, T });
+      });
+    }
+    return { name: safe(clip.name), frames: nf, loop: /_L$/.test(clip.name), tracks };
+  });
+}
+function writeChr0(out, at0, anim) {
+  const at = out.n;
+  out.u32(0x43485230); out.u32(0); out.u32(4); out.s32(-at);
+  const dF = out.n; out.u32(0); out.name(at, anim.name); out.u32(0);
+  out.u16(anim.frames); out.u16(anim.tracks.length); out.u32(anim.loop ? 1 : 0); out.u32(0);
+  out.put32(dF, out.n - at);
+  const g = writeDic(out, anim.tracks.map(t => t.name));
+  const fixed = a => a.every(v => Math.abs(v - a[0]) < 1e-6);
+  anim.tracks.forEach((t, i) => {
+    out.align(4); const e = out.n; g.set(i, e);
+    const fr = t.R.map(fixed), ft = t.T.map(fixed);
+    const code = 1 | 8 | 0x10 | (7 << 13) | (fr[0] ? 1 << 16 : 0) | (fr[1] ? 1 << 17 : 0) | (fr[2] ? 1 << 18 : 0)
+      | (ft[0] ? 1 << 19 : 0) | (ft[1] ? 1 << 20 : 0) | (ft[2] ? 1 << 21 : 0) | (1 << 23) | (1 << 24) | (6 << 27) | (3 << 30);
+    out.name(e, t.name); out.u32(code >>> 0);
+    const pend = [];
+    for (let k = 0; k < 3; k++) { if (fr[k]) out.f32(t.R[k][0]); else { pend.push({ at: out.n, kind: 'L4', v: t.R[k] }); out.u32(0); } }
+    for (let k = 0; k < 3; k++) { if (ft[k]) out.f32(t.T[k][0]); else { pend.push({ at: out.n, kind: 'I12', v: t.T[k] }); out.u32(0); } }
+    for (const p of pend) {
+      out.align(4); out.put32(p.at, out.n - e);
+      if (p.kind === 'L4') p.v.forEach(v => out.f32(v));
+      else {
+        const n = p.v.length;
+        out.u16(n); out.u16(0); out.f32(n > 1 ? (1 - 2 ** -24) / (n - 1) : 0);
+        p.v.forEach((v, f) => { const tan = n > 1 ? (p.v[Math.min(n - 1, f + 1)] - p.v[Math.max(0, f - 1)]) / (Math.min(n - 1, f + 1) - Math.max(0, f - 1)) : 0; out.f32(f); out.f32(v); out.f32(tan); });
+      }
+    }
+  });
+  out.align(0x20);
+  out.put32(at + 4, out.n - at);
+}
+
+async function brres(scene) {
+  const M = brresModel(scene), texList = M.texNames.map(tn => ({ name: tn, t: scene.textures[M.matList.find(m => m.tex === tn).texIndex] }));
+  const anims = chr0Clips(scene, M);
+  const out = new BEW();
+  out.u32(0x62726573); out.u16(0xFEFF); out.u16(0); out.u32(0); out.u16(0x10); out.u16(1 + 1 + texList.length + anims.length);
+  const root = out.n; out.u32(0x726F6F74); out.u32(0);
+  const folders = ['3DModels(NW4R)', ...(texList.length ? ['Textures(NW4R)'] : []), ...(anims.length ? ['AnmChr(NW4R)'] : [])];
+  const gRoot = writeDic(out, folders);
+  const gModels = writeDic(out, [M.name]); gRoot.set(0, gModels.at);
+  let gTex = null; if (texList.length) { gTex = writeDic(out, texList.map(t => t.name)); gRoot.set(1, gTex.at); }
+  let gChr = null; if (anims.length) { gChr = writeDic(out, anims.map(a => a.name)); gRoot.set(folders.length - 1, gChr.at); }
+  out.put32(root + 4, out.n - root);
+  out.align(0x20);
+  // MDL0: copy its bytes, rebase its name references
+  const mdlAt = out.n; gModels.set(0, mdlAt);
+  const mb = M.w.bytes(); out.room(mb.length); out.b.set(mb, out.n); out.n += mb.length;
+  out.puts32(mdlAt + 0x0C, -mdlAt);
+  for (const r of M.w.names) out.names.push({ at: r.at + mdlAt, base: r.base + mdlAt, str: r.str });
+  // TEX0 v1, RGBA8, one level
+  texList.forEach(({ name, t }, i) => {
+    out.align(0x20); const at = out.n; gTex.set(i, at);
+    const px = rgba8Tex(t);
+    out.u32(0x54455830); out.u32(0); out.u32(1); out.s32(-at); out.u32(0x40); out.name(at, name);
+    out.u32(0); out.u16(t.width); out.u16(t.height); out.u32(6); out.u32(1); out.f32(0); out.f32(0); out.u32(0); out.zero(12);
+    out.room(px.length); out.b.set(px, out.n); out.n += px.length; out.align(0x20);
+    out.put32(at + 4, out.n - at);
+  });
+  anims.forEach((a, i) => { out.align(0x20); gChr.set(i, out.n); writeChr0(out, out.n, a); });
+  out.strings(); out.align(0x20);
+  out.put32(8, out.n);
+  return [[scene.name + '.brres', out.bytes()]];
+}
+
 async function exportScene(scene, fmt, png) {
   switch (fmt) {
     case 'glb': return gltf(scene, png, true);
@@ -498,8 +974,9 @@ async function exportScene(scene, fmt, png) {
     case 'dae': return dae(scene, png);
     case 'smd': return smd(scene, png);
     case 'obj': return obj(scene, png);
+    case 'brres': return brres(scene);
   }
   throw new Error('Unknown format ' + fmt);
 }
-G.CodeKExport = { exportScene, zip, build, crc32, concat };
+G.CodeKExport = { exportScene, zip, build, crc32, concat, brresModel, chr0Clips, matchClip, clipLocal };
 })(typeof globalThis !== 'undefined' ? globalThis : window);

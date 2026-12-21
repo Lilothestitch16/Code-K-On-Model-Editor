@@ -23,6 +23,7 @@ global CodeK_Asm
 global CodeK_Factory
 global CodeK_FactorySrc
 global CodeK_ImporterRollout
+global CodeK_ImporterFloater
 global CodeK_LastScene
 global CodeK_LastBones = #()     -- #(#(meshIndex, bones array), ...)
 
@@ -77,15 +78,266 @@ namespace CodeK
         public bool HasAlpha;
     }
 
+    // Bone names: the files carry none (a skeleton is offsets + parents). The characters were built on a 3ds Max
+    // Biped and keep its bone order and hierarchy, so the Biped names are recovered from the structure (same
+    // indices on Wii/GameCube, PSP and PC/PS2). Mirrors codek/bonenames.py and the editor's boneNames.
+    static class BoneNamer
+    {
+        static List<int> Kids(int[] P, int b) { List<int> o = new List<int>(); for (int c = 0; c < P.Length; c++) if (P[c] == b) o.Add(c); return o; }
+        static List<int> Chain(int[] P, int b) { List<int> o = new List<int>(); o.Add(b); for (;;) { List<int> k = Kids(P, o[o.Count - 1]); if (k.Count != 1) return o; o.Add(k[0]); } }
+        static string Side(double x, double lx) { return (x > 0) == (lx > 0) ? \"L\" : \"R\"; }
+        static string Num(int j) { return j == 0 ? \"\" : j.ToString(); }
+        static double Top(int[] P, double[][] w, int c)
+        {
+            double best = w[c][1]; Stack<int> st = new Stack<int>(); st.Push(c);
+            while (st.Count > 0) { int x = st.Pop(); best = Math.Max(best, w[x][1]); foreach (int k in Kids(P, x)) st.Push(k); }
+            return best;
+        }
+        static string[] Biped(int[] P, double[][] w)
+        {
+            int n = P.Length; List<int> roots = new List<int>(); for (int b = 0; b < n; b++) if (P[b] < 0) roots.Add(b);
+            if (roots.Count != 1 || n < 14) return null;
+            int root = roots[0]; List<int> k0 = Kids(P, root); if (k0.Count != 1) return null;
+            int pelvis = k0[0]; List<int> pk = Kids(P, pelvis);
+            List<int> legs = new List<int>(), ups = new List<int>();
+            foreach (int c in pk) { List<int> ch = Chain(P, c); if (ch.Count == 4 && w[ch[3]][1] < w[pelvis][1] * 0.25) legs.Add(c); }
+            foreach (int c in pk) if (!legs.Contains(c) && w[c][1] > w[pelvis][1]) ups.Add(c);
+            if (legs.Count != 2 || ups.Count == 0) return null;
+            int spine0 = ups[0]; foreach (int c in ups) if (Top(P, w, c) > Top(P, w, spine0)) spine0 = c;
+            List<int> lc = Chain(P, legs[0]); double lx = (w[lc[3]][2] - w[lc[2]][2]) >= 0 ? 1 : -1;
+            string[] N = new string[n];
+            N[root] = \"Bip01\"; N[pelvis] = \"Bip01 Pelvis\";
+            string[] legParts = { \"Thigh\", \"Calf\", \"Foot\", \"Toe0\" };
+            foreach (int c in legs) { string sd = Side(w[c][0], lx); List<int> ch = Chain(P, c); for (int i = 0; i < 4; i++) N[ch[i]] = \"Bip01 \" + sd + \" \" + legParts[i]; }
+            int bb = spine0, neck = -1; List<int> spine = new List<int>();
+            for (;;)
+            {
+                List<int> kk = Kids(P, bb); int sides = 0; foreach (int c in kk) if (Math.Abs(w[c][0] - w[bb][0]) > 30) sides++;
+                if (sides >= 2) { neck = bb; break; }
+                if (kk.Count != 1) return null;
+                spine.Add(bb); bb = kk[0];
+            }
+            for (int i = 0; i < spine.Count; i++) N[spine[i]] = \"Bip01 Spine\" + Num(i);
+            N[neck] = \"Bip01 Neck\";
+            List<int> arms = new List<int>(), heads = new List<int>();
+            foreach (int c in Kids(P, neck)) { if (Math.Abs(w[c][0] - w[neck][0]) > 30) arms.Add(c); else heads.Add(c); }
+            foreach (int h in heads)
+            {
+                N[h] = \"Bip01 Head\";
+                foreach (int c in Kids(P, h))
+                {
+                    double dx = w[c][0] - w[h][0], fwd = (w[c][2] - w[h][2]) * lx;
+                    string where = Math.Abs(fwd) > Math.Abs(dx) ? (fwd < 0 ? \"Back\" : \"Front\") : Side(dx, lx);
+                    List<int> ch = Chain(P, c); for (int j = 0; j < ch.Count; j++) N[ch[j]] = \"Bip01 Hair \" + where + Num(j);
+                }
+            }
+            string[] armParts = { \"Clavicle\", \"UpperArm\", \"Forearm\", \"Hand\" };
+            foreach (int c in arms)
+            {
+                string sd = Side(w[c][0], lx); List<int> ch = Chain(P, c);
+                for (int i = 0; i < ch.Count && i < 4; i++) N[ch[i]] = \"Bip01 \" + sd + \" \" + armParts[i];
+                if (ch.Count < 4) continue;
+                int hand = ch[3], f = 0;
+                foreach (int fc in Kids(P, hand))
+                {
+                    List<int> c2 = Chain(P, fc); double reach = 0;
+                    foreach (int x in c2) reach = Math.Max(reach, Math.Abs(w[x][0] - w[hand][0]) + Math.Abs(w[x][2] - w[hand][2]));
+                    if (reach > 2000) { for (int j = 0; j < c2.Count; j++) N[c2[j]] = \"Bip01 \" + sd + \" Weapon\" + Num(j); continue; }
+                    for (int j = 0; j < c2.Count; j++) N[c2[j]] = \"Bip01 \" + sd + \" Finger\" + f + Num(j);
+                    f++;
+                }
+            }
+            List<int> extras = new List<int>(); foreach (int c in pk) if (!legs.Contains(c) && c != spine0) extras.Add(c);
+            int t = 0;
+            foreach (int c in extras)
+            {
+                List<int> ch = Chain(P, c); if (ch.Count <= 1) continue;
+                for (int j = 0; j < ch.Count; j++) N[ch[j]] = \"Bip01 Tail\" + (t == 0 ? \"\" : (t + 1).ToString()) + Num(j);
+                t++;
+            }
+            foreach (int c in extras)
+            {
+                if (N[c] != null) continue;
+                double dx = w[c][0] - w[pelvis][0], fwd = (w[c][2] - w[pelvis][2]) * lx;
+                N[c] = \"Bip01 Skirt \" + (Math.Abs(dx) > 1.5 * Math.Abs(fwd) ? \"Side\" : (fwd > 0 ? \"Front\" : \"Back\")) + \" \" + Side(dx, lx);
+            }
+            return N;
+        }
+        static bool Full(string[] N) { foreach (string x in N) if (x == null) return false; return true; }
+        static string[] Table(string name, int[] P, double[][] w)
+        {
+            int n = P.Length; string up = (name ?? \"\").ToUpper();
+            if (n == 1) return new string[] { \"Root\" };
+            if (up.Contains(\"WINGS\") && n == 11)
+            {
+                string[] N = new string[n]; N[0] = \"Wings Root\";
+                foreach (int c in Kids(P, 0))
+                {
+                    string sd = Side(w[c][0], 1); N[c] = \"Wing \" + sd + \" Base\";
+                    List<int> mk = Kids(P, c); if (mk.Count == 0) return null; int mid = mk[0]; N[mid] = \"Wing \" + sd + \" Arm\";
+                    List<int> k = Kids(P, mid); if (k.Count == 0) return null;
+                    int tip = k[0]; foreach (int x in k) if (Kids(P, x).Count < Kids(P, tip).Count) tip = x;
+                    N[tip] = \"Wing \" + sd + \" Tip\";
+                    foreach (int x in k) if (x != tip) { N[x] = \"Wing \" + sd + \" Feather\"; foreach (int y in Kids(P, x)) N[y] = \"Wing \" + sd + \" Feather Tip\"; }
+                }
+                return Full(N) ? N : null;
+            }
+            if (up.Contains(\"FAN\") && n == 3)
+            {
+                string[] N = new string[n]; N[0] = \"Fan Root\"; foreach (int c in Kids(P, 0)) N[c] = \"Fan Blade \" + Side(w[c][0], 1);
+                return Full(N) ? N : null;
+            }
+            if (up.Contains(\"BLOCK\") && n == 14)
+            {
+                string[] N = new string[n]; N[0] = \"Body\";
+                foreach (int c in Kids(P, 0))
+                {
+                    List<int> k = Kids(P, c); if (k.Count == 0) { N[c] = \"Top\"; continue; }
+                    double z = w[c][2]; string row = z > 300 ? \"Front\" : (z < -300 ? \"Back\" : \"Mid\"), sd = Side(w[c][0], 1);
+                    N[c] = \"Leg \" + row + \" \" + sd + \" Upper\"; N[k[0]] = \"Leg \" + row + \" \" + sd + \" Lower\";
+                }
+                return Full(N) ? N : null;
+            }
+            if (up.EndsWith(\"_MAN\") && n == 13)
+            {
+                string[] N = new string[n]; N[0] = \"Manta Root\";
+                foreach (int c in Kids(P, 0))
+                {
+                    if (w[c][2] > w[0][2])
+                    {
+                        N[c] = \"Manta Body\";
+                        foreach (int x in Kids(P, c))
+                        {
+                            List<int> k = Chain(P, x);
+                            if (k.Count == 1) N[x] = \"Manta Head\";
+                            else { string sd = Side(w[x][0], 1); for (int j = 0; j < k.Count; j++) N[k[j]] = \"Manta Wing \" + sd + \" \" + (j + 1); }
+                        }
+                    }
+                    else { List<int> k = Chain(P, c); for (int j = 0; j < k.Count; j++) N[k[j]] = \"Manta Tail\" + Num(j); }
+                }
+                return Full(N) ? N : null;
+            }
+            return null;
+        }
+        static string[] Generic(int[] P, double[][] w)
+        {
+            int n = P.Length, nroots = 0; foreach (int p in P) if (p < 0) nroots++;
+            string[] N = new string[n];
+            for (int b = 0; b < n; b++) if (P[b] < 0) N[b] = nroots == 1 ? \"Root\" : \"Root\" + b;
+            int count = 0;
+            for (int b = 0; b < n; b++)
+            {
+                int p = P[b];
+                if (p >= 0 && N[p] != null && (Kids(P, p).Count > 1 || P[p] < 0) && N[b] == null)
+                {
+                    count++; string sd = Math.Abs(w[b][0]) < 30 ? \"C\" : Side(w[b][0], 1);
+                    List<int> ch = Chain(P, b); for (int j = 0; j < ch.Count; j++) N[ch[j]] = \"Chain\" + count.ToString(\"00\") + \" \" + sd + \" \" + (j + 1);
+                }
+            }
+            return N;
+        }
+        // world: bind-pose world positions in game units
+        public static string[] Names(string model, int[] P, double[][] w)
+        {
+            string[] N = null;
+            try { N = Biped(P, w) ?? Table(model, P, w) ?? Generic(P, w); } catch (Exception) { N = null; }
+            if (N == null) N = new string[P.Length];
+            Dictionary<string, int> seen = new Dictionary<string, int>(); string[] o = new string[P.Length];
+            for (int b = 0; b < P.Length; b++)
+            {
+                string nm = N[b] ?? (\"Bone\" + b.ToString(\"00\"));
+                if (seen.ContainsKey(nm)) { seen[nm]++; nm = nm + \" \" + seen[nm]; } else seen[nm] = 0;
+                o[b] = nm;
+            }
+            return o;
+        }
+    }
+
     public class Factory
     {
         public Scene Load(string level, string tin, string gfx, string texDir, double unitScale)
         {
             return new Scene(level, tin, gfx, texDir, unitScale);
         }
+        // For each vertex (0-based), the first vertex with the same position and (nearly) the same normal.
+        // The game splits vertices at UV seams; welding those for the geometry (UVs stay per corner) lets
+        // 3ds Max smooth across seams, while vertices split for hard edges (different normals) stay apart.
+        public int[] WeldMap(MeshData m)
+        {
+            int n = m.Positions.Length / 3; int[] rep = new int[n];
+            Dictionary<string, List<int>> byPos = new Dictionary<string, List<int>>();
+            float[] P = m.Positions, N = m.Normals; bool hasN = N != null && N.Length == P.Length;
+            for (int i = 0; i < n; i++)
+            {
+                string key = Math.Round(P[i * 3] * 1e4).ToString() + \",\" + Math.Round(P[i * 3 + 1] * 1e4) + \",\" + Math.Round(P[i * 3 + 2] * 1e4);
+                List<int> cands; rep[i] = i;
+                if (!byPos.TryGetValue(key, out cands)) { cands = new List<int>(); byPos[key] = cands; }
+                foreach (int j in cands)
+                {
+                    if (!hasN) { rep[i] = j; break; }
+                    double d = N[i * 3] * N[j * 3] + N[i * 3 + 1] * N[j * 3 + 1] + N[i * 3 + 2] * N[j * 3 + 2];
+                    if (d > 0.985) { rep[i] = j; break; }   // within ~10 degrees: same smooth vertex
+                }
+                if (rep[i] == i) cands.Add(i);
+            }
+            return rep;
+        }
         public Scene LoadPacks(string[] paths, string texDir, double unitScale)
         {
             return new Scene(paths, texDir, unitScale);
+        }
+        // the models (.uno) stored in K-On! packs: \"pack index \\t model name \\t triangles \\t bones\" each
+        public string[] ListPackParts(string[] paths) { return Scene.ListParts(paths); }
+        // only the given parts (\"pack index:model name\", from ListPackParts); they still combine into one rig
+        public Scene LoadPackParts(string[] paths, string[] parts, string texDir, double unitScale)
+        {
+            return new Scene(paths, parts, texDir, unitScale);
+        }
+        // CAM.BIN (little-endian everywhere): 48-byte records. Returns 10 numbers per camera:
+        // zone, special (0/1), x, y, z (metres), yaw, pitch (degrees), zoom, fov (radians), speed.
+        public double[] LoadCam(string path)
+        {
+            byte[] d = File.ReadAllBytes(path); int n = d.Length / 48; double[] r = new double[n * 10];
+            for (int i = 0; i < n; i++)
+            {
+                int o = i * 48; uint zone = BitConverter.ToUInt32(d, o + 12);
+                r[i * 10] = zone & 0xFFFF; r[i * 10 + 1] = (zone >> 16) != 0 ? 1 : 0;
+                for (int k = 0; k < 3; k++) r[i * 10 + 2 + k] = BitConverter.ToInt32(d, o + 4 * k) / 65536.0;
+                r[i * 10 + 5] = BitConverter.ToInt32(d, o + 16); r[i * 10 + 6] = BitConverter.ToInt32(d, o + 20);
+                r[i * 10 + 7] = BitConverter.ToInt32(d, o + 32) / 65536.0;
+                r[i * 10 + 8] = BitConverter.ToSingle(d, o + 40); r[i * 10 + 9] = BitConverter.ToSingle(d, o + 44);
+            }
+            return r;
+        }
+        // DATA.BIN / DATAB.BIN (big-endian everywhere): u32 count, section sizes; an entity is a 3x3 identity block
+        // (0x10000000) then s32 x3 position (16.16 m); the u32 before it is its kind. Returns 5 numbers per entity:
+        // section, kind, x, y, z (metres).
+        public double[] LoadDataBin(string path)
+        {
+            byte[] d = File.ReadAllBytes(path); List<double> r = new List<double>();
+            Func<int, uint> be = q => (uint)((d[q] << 24) | (d[q + 1] << 16) | (d[q + 2] << 8) | d[q + 3]);
+            int n = (int)be(0), o = 4 + 4 * n;
+            for (int i = 0; i < n; i++)
+            {
+                int size = (int)be(4 + 4 * i);
+                for (int a = o; a < o + size - 32; a += 4)
+                {
+                    // 3x3 rotation (9 x s16 4.12, rows), u16 0 pad, s32 x3 position (16.16 m)
+                    double[] M = new double[9]; bool any = false;
+                    for (int k = 0; k < 9; k++) { M[k] = (short)((d[a + 2 * k] << 8) | d[a + 2 * k + 1]) / 4096.0; any |= M[k] != 0; }
+                    if (!any || d[a + 18] != 0 || d[a + 19] != 0) continue;
+                    bool ok = true;
+                    for (int rr = 0; rr < 3 && ok; rr++) for (int cc = 0; cc < 3; cc++)
+                        if (Math.Abs(M[rr * 3] * M[cc * 3] + M[rr * 3 + 1] * M[cc * 3 + 1] + M[rr * 3 + 2] * M[cc * 3 + 2] - (rr == cc ? 1 : 0)) > 0.05) { ok = false; break; }   // low-precision matrices
+                    double det = M[0] * (M[4] * M[8] - M[5] * M[7]) - M[1] * (M[3] * M[8] - M[5] * M[6]) + M[2] * (M[3] * M[7] - M[4] * M[6]);
+                    if (!ok || Math.Abs(det - 1) > 0.1) continue;
+                    r.Add(i); r.Add(be(a - 4) & 0xFFFF);
+                    for (int k = 0; k < 3; k++) r.Add((int)be(a + 20 + 4 * k) / 65536.0);
+                    for (int k = 0; k < 9; k++) r.Add(M[k]);   // 14 values per entity
+                }
+                o += size;
+            }
+            return r.ToArray();
         }
         public bool IsPack(string path)
         {
@@ -250,6 +502,9 @@ namespace CodeK
             uint le = BitConverter.ToUInt32(data, 0);
             uint bev = (uint)((data[0] << 24) | (data[1] << 16) | (data[2] << 8) | data[3]);
             int dsize;
+            // stored container: u32 0 (no compression), u32 size, then the raw payload (PC L104 files)
+            if (le == 0 && BitConverter.ToUInt32(data, 4) == data.Length - 8) { byte[] raw = new byte[data.Length - 8]; Array.Copy(data, 8, raw, 0, raw.Length); return raw; }
+            if (le == 0 && (uint)((data[4] << 24) | (data[5] << 16) | (data[6] << 8) | data[7]) == data.Length - 8) { bigEndian = true; byte[] raw = new byte[data.Length - 8]; Array.Copy(data, 8, raw, 0, raw.Length); return raw; }
             if (le == data.Length - 8) dsize = (int)BitConverter.ToUInt32(data, 4);
             else if (bev == data.Length - 8) { bigEndian = true; dsize = (data[4] << 24) | (data[5] << 16) | (data[6] << 8) | data[7]; }
             else { bigEndian = BitConverter.ToUInt32(data, 0) > 0x10000; return data; }
@@ -516,7 +771,44 @@ namespace CodeK
             List<string> r = new List<string>(); for (int i = 0; i < n; i++) r.Add(o[i] ?? (\"node\" + i.ToString(\"00\"))); return r;
         }
         static bool IsFmdx(byte[] h) { return h.Length > 0x54 && h[0] == 'F' && h[1] == 'M' && h[2] == 'D' && h[3] == 'X'; }
-        void LoadFmdx(List<byte[]> packs, string texDir, double unitScale)
+        static List<byte[]> ReadPacks(string[] packPaths)
+        {
+            List<byte[]> packs = new List<byte[]>();
+            foreach (string p in packPaths)
+                if (!string.IsNullOrEmpty(p) && File.Exists(p)) { byte[] x = File.ReadAllBytes(p); if (IsFmdx(x)) packs.Add(x); }
+            if (packs.Count == 0) throw new Exception(\"No K-On! (FMDX) packs among the given files\");
+            return packs;
+        }
+        public static string[] ListParts(string[] packPaths)
+        {
+            List<byte[]> packs = ReadPacks(packPaths); List<string> res = new List<string>();
+            for (int pk = 0; pk < packs.Count; pk++)
+            {
+                byte[] d = packs[pk]; int n0 = L32(d, 8);
+                List<string> paths = new List<string>(); List<byte[]> blobs = new List<byte[]>();
+                for (int i = 0; i < n0; i++)
+                {
+                    int b = 0x54 + i * 0x90; int off = L32(d, b + 0x80), size = L32(d, b + 0x84);
+                    byte[] x = new byte[size]; Array.Copy(d, off, x, 0, size); paths.Add(NStr(d, b)); blobs.Add(x);
+                }
+                for (int i = 0; i < paths.Count; i++)
+                {
+                    if (!paths[i].ToLower().EndsWith(\".uno\")) continue;
+                    int k = paths[i].LastIndexOf('/'); string fn = k < 0 ? paths[i] : paths[i].Substring(k + 1), dir = k < 0 ? \"\" : paths[i].Substring(0, k);
+                    List<string> names = null;
+                    for (int j = 0; j < paths.Count; j++) { int kj = paths[j].LastIndexOf('/'); if ((kj < 0 ? \"\" : paths[j].Substring(0, kj)) == dir && paths[j].ToLower().EndsWith(\".una\")) names = ParseUna(blobs[j]); }
+                    NModel m = ParseUno(blobs[i], fn.Substring(0, fn.Length - 4), names);
+                    res.Add(pk + \"\\t\" + m.Name + \"\\t\" + m.T.Count + \"\\t\" + m.Parents.Count);
+                }
+            }
+            return res.ToArray();
+        }
+        public Scene(string[] packPaths, string[] parts, string texDir, double unitScale)
+        {
+            HashSet<string> only = new HashSet<string>(); if (parts != null) foreach (string p in parts) only.Add(p);
+            LoadFmdx(ReadPacks(packPaths), texDir, unitScale, only);
+        }
+        void LoadFmdx(List<byte[]> packs, string texDir, double unitScale, HashSet<string> only = null)
         {
             Platform = 6; Log = \"\";
             List<string> paths = new List<string>(); List<byte[]> blobs = new List<byte[]>(); List<int> packOf = new List<int>();
@@ -547,10 +839,12 @@ namespace CodeK
             for (int i = 0; i < n; i++)
             {
                 string fn = fileOf(paths[i]); if (!fn.ToLower().EndsWith(\".uno\")) continue;
+                if (only != null && !only.Contains(packOf[i] + \":\" + fn.Substring(0, fn.Length - 4))) continue;   // part picking
                 List<string> names = null;
                 for (int j = 0; j < n; j++) if (packOf[j] == packOf[i] && dirOf(paths[j]) == dirOf(paths[i]) && paths[j].ToLower().EndsWith(\".una\")) names = ParseUna(blobs[j]);
                 models.Add(ParseUno(blobs[i], fn.Substring(0, fn.Length - 4), names));
             }
+            if (models.Count == 0) throw new Exception(\"None of the picked parts are in these packs\");
             // scene-wide material ids: one per (model, material)
             List<int> matTex = new List<int>();
             foreach (NModel m in models)
@@ -612,7 +906,7 @@ namespace CodeK
                 Gm g = new Gm(); g.Name = m.Name; g.Space = \"world\";
                 foreach (double[] p in m.P) { g.P.Add(new int[3]); g.N.Add(new double[3]); }
                 foreach (int[] t in m.T) g.T.Add(t);
-                g.BindP = new List<double[]>(m.P); ComputeNormals(g);
+                g.BindP = new List<double[]>(m.P); ComputeNormals(g, NinjaCreaseDeg);
                 r.Positions = new float[nv * 3]; r.Normals = new float[nv * 3]; r.UVs = new float[nv * 2]; r.Colors = new int[nv * 4];
                 for (int i = 0; i < nv; i++)
                 {
@@ -626,8 +920,7 @@ namespace CodeK
                 for (int i = 0; i < m.T.Count; i++) { r.Faces[i * 3] = m.T[i][0]; r.Faces[i * 3 + 1] = m.T[i][2]; r.Faces[i * 3 + 2] = m.T[i][1]; r.FaceMats[i] = m.T[i][3]; }
                 int nb = m.Parents.Count;
                 r.BoneParents = m.Parents.ToArray(); r.BoneNames = new string[nb]; r.BoneBind = new float[nb * 12];
-                string rigName = m.Rig != null ? m.Rig.Name : m.Name;
-                for (int b = 0; b < nb; b++) { r.BoneNames[b] = rigName + \"_\" + m.Names[b]; Array.Copy(MaxMatrix(\"world\", m.BindW[b], s), 0, r.BoneBind, b * 12, 12); }
+                for (int b = 0; b < nb; b++) { r.BoneNames[b] = m.Names[b]; Array.Copy(MaxMatrix(\"world\", m.BindW[b], s), 0, r.BoneBind, b * 12, 12); }
                 r.WeightsPerVertex = 4; r.VertBones = new int[nv * 4]; r.VertWeights = new float[nv * 4];
                 for (int i = 0; i < nv; i++) for (int k = 0; k < 4; k++)
                 {
@@ -712,7 +1005,7 @@ namespace CodeK
                 {
                     int fmt = u32(p), size = u32(p + 4), width = u32(p + 8), off = u32(p + 12); p += 16;
                     TexData td = new TexData(); td.Index = k; td.Format = fmt; td.Width = width;
-                    if (g != null && off + size <= g.Length)
+                    if (g != null && off >= 0 && off + size <= g.Length)   // offset 0xFFFFFFFF = unused slot (PSP L2)
                     {
                         int w, h, mips; byte[] rgba = DecodeTexture(plat, fmt, width, size, g, off, out w, out h, out mips);
                         td.Width = w; td.Height = h; td.Mips = mips;
@@ -787,9 +1080,12 @@ namespace CodeK
             {
                 int nb = m.Sk.Parents.Length;
                 r.BoneParents = (int[])m.Sk.Parents.Clone(); r.BoneNames = new string[nb]; r.BoneBind = new float[nb * 12];
+                double[][] bw = new double[nb][];
+                for (int b = 0; b < nb; b++) bw[b] = new double[] { m.Sk.BindWorld[b][3], m.Sk.BindWorld[b][7], m.Sk.BindWorld[b][11] };
+                string[] bn = BoneNamer.Names(name, m.Sk.Parents, bw);      // Biped names recovered from the structure
                 for (int b = 0; b < nb; b++)
                 {
-                    r.BoneNames[b] = name + \"_Bone\" + b.ToString(\"00\");
+                    r.BoneNames[b] = bn[b];                                    // no model prefix
                     Array.Copy(MaxMatrix(m.Space, m.Sk.BindWorld[b], s), 0, r.BoneBind, b * 12, 12);
                 }
                 r.VertBones = new int[n * 2]; r.VertWeights = new float[n * 2];
@@ -823,7 +1119,8 @@ namespace CodeK
         // The game splits vertices at texture/material seams: average (angle-weighted) over every face at the
         // same position, leaving out faces more than CreaseDeg away from the vertex's own faces.
         const double CreaseDeg = 60.0;
-        static void ComputeNormals(Gm m)
+        const double NinjaCreaseDeg = 135.0;   // K-On! meshes carry no normals; spiky hair needs a wider crease
+        static void ComputeNormals(Gm m, double creaseDeg = CreaseDeg)
         {
             List<double[]> P = new List<double[]>();
             for (int i = 0; i < m.P.Count; i++) P.Add(m.BindP != null ? m.BindP[i] : new double[] { m.P[i][0], m.P[i][1], m.P[i][2] });
@@ -855,7 +1152,7 @@ namespace CodeK
                     string kk = key(P[vi]); if (!at.ContainsKey(kk)) at[kk] = new List<int[]>(); at[kk].Add(e);
                 }
             }
-            double cosC = Math.Cos(CreaseDeg * Math.PI / 180);
+            double cosC = Math.Cos(creaseDeg * Math.PI / 180);
             for (int vi = 0; vi < P.Count; vi++)
             {
                 double[] bs = new double[3];
@@ -870,22 +1167,25 @@ namespace CodeK
                         double[] g = fn[e[0]];
                         if (g[0] * bs[0] + g[1] * bs[1] + g[2] * bs[2] >= cosC) for (int i = 0; i < 3; i++) acc[i] += g[i] * cw[e[0]][e[1]];
                     }
-                double l = Math.Sqrt(acc[0] * acc[0] + acc[1] * acc[1] + acc[2] * acc[2]); if (l == 0) l = 1;
-                m.N[vi] = new double[] { acc[0] / l, acc[1] / l, acc[2] / l };
+                double l = Math.Sqrt(acc[0] * acc[0] + acc[1] * acc[1] + acc[2] * acc[2]);
+                // faces that point opposite ways can cancel out: fall back to the vertex's own direction
+                m.N[vi] = l > 1e-9 ? new double[] { acc[0] / l, acc[1] / l, acc[2] / l } : new double[] { bs[0], bs[1], bs[2] };
             }
         }
 
         // ------------------------------------------------------------- strips
-        static void Strip(List<int> idx, bool[] kick, int mat, List<int[]> outT, List<int[]> P, bool ps2)
+        static void Strip(List<int> idx, bool[] kick, int mat, List<int[]> outT, List<int[]> P, bool ps2, bool[] wind = null)
         {
             int start = 0;
             for (int i = 0; i < idx.Count; i++)
             {
-                if (kick[i]) { if (i == 0 || !kick[i - 1]) start = i; continue; }
+                // two kicked vertices in a row start a strip; a single kick only skips its own triangle
+                if (kick[i]) { if (i == 0) start = 0; else if (kick[i - 1] && (i < 2 || !kick[i - 2])) start = i - 1; continue; }
                 int k = i - start; if (k < 2) continue;
                 int a = idx[i - 2], b = idx[i - 1], c = idx[i];
                 if (a == b || b == c || a == c) continue;
-                if (Same(P[a], P[b]) || Same(P[b], P[c]) || Same(P[a], P[c])) continue;
+                if (P != null && (Same(P[a], P[b]) || Same(P[b], P[c]) || Same(P[a], P[c]))) continue;
+                if (wind != null) { if (wind[i]) outT.Add(new int[] { a, b, c, mat }); else outT.Add(new int[] { b, a, c, mat }); continue; }   // PC characters: per-vertex winding flag
                 bool even = (k % 2 == 0);
                 if (even == ps2) outT.Add(new int[] { b, a, c, mat }); else outT.Add(new int[] { a, b, c, mat });
             }
@@ -975,7 +1275,7 @@ namespace CodeK
         }
 
         // ------------------------------------------------------------- PSP GE
-        class GeBlock { public int Material, VOff, Stride, Count; public List<int[]> Prims = new List<int[]>(); }
+        class GeBlock { public int Material, VOff, Stride, Count, Next; public List<int[]> Prims = new List<int[]>(); }
 
         List<GeBlock> GeBlocks(int start, int end)
         {
@@ -983,9 +1283,10 @@ namespace CodeK
             while (p + 20 <= end)
             {
                 int size = LE32(d, p), z = LE32(d, p + 4), mat = LE32(d, p + 8), first = LE32(d, p + 16);
-                if (z == 0 && size > 8 && size < 0x100000 && ((first >> 24) & 0xFF) == 0x1D && mat >= 0 && mat < 4096 && p + 16 + size <= d.Length)
+                // z = offset of the next block in a PSP world group's chain (size + 16), 0 on the last one
+                if ((z == 0 || z == size + 16) && size > 8 && size < 0x100000 && ((first >> 24) & 0xFF) == 0x1D && mat >= 0 && mat < 4096 && p + 16 + size <= d.Length)
                 {
-                    int q = p + 20; GeBlock b = new GeBlock(); b.Material = mat;
+                    int q = p + 20; GeBlock b = new GeBlock(); b.Material = mat; b.Next = z;
                     while (q + 4 <= p + 16 + size)
                     {
                         int w = LE32(d, q); q += 4; int cmd = (w >> 24) & 0xFF;
@@ -1178,6 +1479,30 @@ namespace CodeK
                     int bi = 0;
                     foreach (GxBlock b in GxBlocks(groupStart, end)) if (b.Tag == \"MWDL\") { int t0 = tris.Count; GxToTris(b, nverts, tris, m.P); TriSets.Tag(tris, t0, bi++); }
                     if (tris.Count > 0) { m.T = tris; m.Source = \"gx-dl\"; }
+                }
+                if (Platform == 3)
+                {
+                    // PC world levels: the face list holds only collision faces; the drawn world is VIF packets
+                    // per group (8 slot headers each, like PC DYNO objects) after the group table and unk1 x 64 bytes
+                    m.P = new List<int[]>(); m.UV = new List<double[]>(); m.C = new List<int[]>(); m.N = new List<double[]>();
+                    m.T = new List<int[]>(); m.Source = \"vif\";
+                    List<int[]> grecs = new List<int[]>(); for (int g = 0; g < ngroups; g++) grecs.Add(new int[] { 0, 0, 0 });
+                    int after; List<PcObj> wobjs = PcDyno(groupStart + ngroups * 0x94 + U32(o + 16) * 64, end, grecs, out after);
+                    for (int gi = 0; gi < wobjs.Count; gi++) { int t0 = m.T.Count; PcWorldGroup(wobjs[gi], m); TriSets.Tag(m.T, t0, gi); }
+                }
+                if (Platform == 6 && m.T.Count == 0 && colT.Count > 0)
+                {
+                    // PSP world levels (L2): collision-only face list; the drawn world is GE block chains per
+                    // group after the group table and unk1 x 64 bytes (second header word = next block, 0 = last)
+                    m.P = new List<int[]>(); m.UV = new List<double[]>(); m.C = new List<int[]>(); m.N = new List<double[]>();
+                    m.T = new List<int[]>(); m.Source = \"ge\";
+                    int gi = 0, t0 = 0;
+                    foreach (GeBlock b in GeBlocks(groupStart + ngroups * 0x94 + U32(o + 16) * 64, end))
+                    {
+                        GeToMesh(b, m);
+                        if (b.Next == 0) { TriSets.Tag(m.T, t0, gi++); t0 = m.T.Count; }
+                    }
+                    if (t0 < m.T.Count) TriSets.Tag(m.T, t0, gi);
                 }
             }
             else if (Platform == 3) { m.Source = \"vif\"; int bi = 0; foreach (VifBatch b in VifBatches(groupStart, end)) { int t0 = m.T.Count; VifToMesh(b, m); TriSets.Tag(m.T, t0, bi++); } }
@@ -1493,7 +1818,7 @@ namespace CodeK
             for (int i = 0; i < count; i++)
             {
                 int k = 0;
-                while (o + 44 <= end && !(d[o] == 5 && U16(o + 2) == 1 && d[o + 1] > 0 && d[o + 1] < 255) && k < 64) { o += 4; k++; }
+                while (o + 44 <= end && !(d[o] == 5 && d[o + 2] == 0 && d[o + 3] == 1 && d[o + 1] > 0 && d[o + 1] < 255) && k < 64) { o += 4; k++; }
                 if (o + 44 > end) break;
                 if (first < 0) first = o;
                 Clip c = new Clip(); c.NB = d[o + 1]; c.Frames = U16(o + 8); int size = U32(o + 4);
@@ -1515,6 +1840,157 @@ namespace CodeK
         }
 
         // ------------------------------------------------------------- DYNO
+        // ------------------------------------------------------------- PC DYNO objects
+        // Per object: 8 slot headers (u32 0x6000_0000|qwc, 0, 0, 0; a non-empty slot holds sub headers
+        // [0x6000_0000|qwc, 0, ?, material] each followed by VIF batches), then the skeleton of skinned
+        // objects. Batch rows by VU address: count, V4-8 flags (byte0 = bone0*4, byte2&0x20 = winding, byte3 = strip kick),
+        // V4-16 pos (w = weight0*4096), [V4-16 pos2 (w = weight1*4096)], V4-16 uv (/4096, w = bone1*4), V4-8 normal.
+        class PcBatch { public int Count; public List<int[]> Rows = new List<int[]>(); }   // row: cmd, addr, offset
+        class PcSub { public int Material; public List<PcBatch> Batches = new List<PcBatch>(); }
+        class PcObj { public List<PcSub> Subs = new List<PcSub>(); public Skel Sk; }
+        int dummyQ;
+        static bool HasBones(List<int[]> recs) { foreach (int[] r in recs) if (r[2] > 0) return true; return false; }
+        uint LE32(int o) { return (uint)(d[o] | (d[o + 1] << 8) | (d[o + 2] << 16) | (d[o + 3] << 24)); }
+        short LES16(int o) { return (short)(d[o] | (d[o + 1] << 8)); }
+        bool PcHdr(int o, out int qwc)
+        {
+            qwc = 0; if (o + 4 > d.Length) return false;
+            uint w = LE32(o); qwc = (int)(w & 0xFFFF); return (w & 0xFFFF0000u) == 0x60000000u;
+        }
+        List<PcBatch> PcBatches(int o, int end)
+        {
+            List<PcBatch> res = new List<PcBatch>();
+            while (o + 8 <= end)
+            {
+                if (LE32(o) != 0x6001C000u) { o += 4; continue; }
+                PcBatch b = new PcBatch(); b.Count = (int)LE32(o + 4); int q = o + 8;
+                while (q + 4 <= end)
+                {
+                    int imm = d[q] | (d[q + 1] << 8), num = d[q + 2] == 0 ? 256 : d[q + 2], cmd = d[q + 3];
+                    if (cmd == 0x17) { q += 4; break; }
+                    if ((cmd & 0x60) != 0x60) { q += 4; continue; }
+                    b.Rows.Add(new int[] { cmd & 0xF, imm & 0x3FF, q + 4 }); q += 4 + UnpackSize(cmd & 0xF, num);
+                }
+                b.Rows.Sort((x, y) => x[1].CompareTo(y[1]));
+                res.Add(b); o = q;
+            }
+            return res;
+        }
+        List<PcObj> PcDyno(int start, int end, List<int[]> recs, out int after)
+        {
+            List<PcObj> objs = new List<PcObj>(); int o = (start + 15) & ~15; after = o;
+            foreach (int[] rc in recs)
+            {
+                PcObj ob = new PcObj();
+                for (int slot = 0; slot < 8; slot++)
+                {
+                    int qwc; if (!PcHdr(o, out qwc) || o + 16 > end) { after = o; return objs; }
+                    int rend = o + 16 + qwc * 16, p = o + 16;
+                    while (p + 16 <= rend)
+                    {
+                        int q2; if (!PcHdr(p, out q2)) break;
+                        int mat = (int)LE32(p + 12), send = Math.Min(rend, p + 16 + q2 * 16);
+                        if (q2 > 0) { PcSub sb = new PcSub(); sb.Material = mat; sb.Batches = PcBatches(p + 16, send); ob.Subs.Add(sb); }
+                        p = send;
+                    }
+                    o = rend;
+                }
+                int nb = rc[2];
+                if (nb > 0)
+                {
+                    Skel sk = new Skel(); sk.Off = new double[nb][]; sk.Len = new double[nb]; sk.Parents = new int[nb];
+                    for (int b = 0; b < nb; b++)
+                    {
+                        sk.Off[b] = new double[] { LES16(o + b * 8), LES16(o + b * 8 + 2), LES16(o + b * 8 + 4) };
+                        sk.Len[b] = Math.Sqrt(sk.Off[b][0] * sk.Off[b][0] + sk.Off[b][1] * sk.Off[b][1] + sk.Off[b][2] * sk.Off[b][2]);
+                        sk.Parents[b] = d[o + nb * 8 + b] == 255 ? -1 : d[o + nb * 8 + b];
+                    }
+                    ob.Sk = sk; o = (o + nb * 8 + (nb + 7) / 8 * 8 + 15) & ~15;
+                }
+                objs.Add(ob);
+            }
+            after = o; return objs;
+        }
+        void PcWorldGroup(PcObj ob, Gm m)
+        {
+            // world rows: V4-8 flags (byte2&0x20 winding, byte3 kick), V4-16 position, V4-16 uv (/4096), V4-8 colour (0x80 = 1.0)
+            Dictionary<string, int> seen = new Dictionary<string, int>();
+            foreach (PcSub sub in ob.Subs)
+                foreach (PcBatch bt in sub.Batches)
+                {
+                    int n = bt.Count; List<int[]> v8 = new List<int[]>(), v16 = new List<int[]>();
+                    foreach (int[] r in bt.Rows) { if (r[0] == 0xE) v8.Add(r); else if (r[0] == 0xD) v16.Add(r); }
+                    if (v16.Count == 0 || v8.Count == 0) continue;
+                    int fl = v8[0][2], cl = v8.Count > 1 ? v8[v8.Count - 1][2] : -1, ps = v16[0][2], uo = v16.Count > 1 ? v16[1][2] : -1;
+                    List<int> idx = new List<int>(); bool[] kick = new bool[n], wind = new bool[n];
+                    for (int i = 0; i < n; i++)
+                    {
+                        kick[i] = (d[fl + i * 4 + 3] & 1) != 0; wind[i] = (d[fl + i * 4 + 2] & 0x20) != 0;
+                        int[] P = { LES16(ps + i * 8), LES16(ps + i * 8 + 2), LES16(ps + i * 8 + 4), LES16(ps + i * 8 + 6) };
+                        int[] U = uo >= 0 ? new int[] { LES16(uo + i * 8), LES16(uo + i * 8 + 2), LES16(uo + i * 8 + 4), LES16(uo + i * 8 + 6) } : null;
+                        int[] C = cl >= 0 ? new int[] { d[cl + i * 4], d[cl + i * 4 + 1], d[cl + i * 4 + 2], d[cl + i * 4 + 3] } : null;
+                        string key = string.Join(\",\", P) + \"|\" + (U != null ? string.Join(\",\", U) : \"\") + \"|\" + (C != null ? string.Join(\",\", C) : \"\");
+                        int k;
+                        if (!seen.TryGetValue(key, out k))
+                        {
+                            k = m.P.Count; seen[key] = k;
+                            int[] col = C != null ? new int[] { Math.Min(255, C[0] * 2), Math.Min(255, C[1] * 2), Math.Min(255, C[2] * 2), Math.Min(255, C[3] * 2) } : new int[] { 255, 255, 255, 255 };
+                            m.Add(new int[] { P[0], P[1], P[2] }, U != null ? new double[] { U[0] / 4096.0, U[1] / 4096.0 } : new double[] { 0, 0 }, col, null);
+                        }
+                        idx.Add(k);
+                    }
+                    Strip(idx, kick, sub.Material, m.T, null, true, wind);
+                }
+        }
+        void PcObjectMesh(PcObj ob, Gm m)
+        {
+            Dictionary<string, int> seen = new Dictionary<string, int>();
+            if (ob.Sk != null) m.Sk = ob.Sk;
+            foreach (PcSub sub in ob.Subs)
+                foreach (PcBatch bt in sub.Batches)
+                {
+                    int n = bt.Count; List<int[]> v8 = new List<int[]>(), v16 = new List<int[]>();
+                    foreach (int[] r in bt.Rows) { if (r[0] == 0xE) v8.Add(r); else if (r[0] == 0xD) v16.Add(r); }
+                    if (v16.Count == 0) continue;
+                    int fl = v8.Count > 0 ? v8[0][2] : -1, nr = v8.Count > 1 ? v8[v8.Count - 1][2] : -1;
+                    int p1 = v16[0][2], p2 = v16.Count > 2 ? v16[1][2] : -1, uv = v16.Count > 1 ? v16[v16.Count - 1][2] : -1;
+                    // last V4-8 row: normals on textured characters, vertex colours (0x80 = 1.0) elsewhere
+                    bool isCol = false;
+                    if (nr >= 0)
+                    {
+                        double sl = 0;
+                        for (int i = 0; i < n; i++) { double a0 = (sbyte)d[nr + i * 4] / 127.0, a1 = (sbyte)d[nr + i * 4 + 1] / 127.0, a2 = (sbyte)d[nr + i * 4 + 2] / 127.0; sl += Math.Sqrt(a0 * a0 + a1 * a1 + a2 * a2); }
+                        sl /= n; isCol = !(sl > 0.85 && sl < 1.15);
+                    }
+                    List<int> idx = new List<int>(); bool[] kick = new bool[n], wind = new bool[n];
+                    for (int i = 0; i < n; i++)
+                    {
+                        wind[i] = fl >= 0 && (d[fl + i * 4 + 2] & 0x20) != 0;
+                        int[] P1 = { LES16(p1 + i * 8), LES16(p1 + i * 8 + 2), LES16(p1 + i * 8 + 4), LES16(p1 + i * 8 + 6) };
+                        int[] P2 = p2 >= 0 ? new int[] { LES16(p2 + i * 8), LES16(p2 + i * 8 + 2), LES16(p2 + i * 8 + 4), LES16(p2 + i * 8 + 6) } : null;
+                        int[] U = uv >= 0 ? new int[] { LES16(uv + i * 8), LES16(uv + i * 8 + 2), LES16(uv + i * 8 + 4), LES16(uv + i * 8 + 6) } : null;
+                        kick[i] = fl >= 0 && (d[fl + i * 4 + 3] & 1) != 0;
+                        string key = string.Join(\",\", P1) + \"|\" + (P2 != null ? string.Join(\",\", P2) : \"\") + \"|\" + (U != null ? string.Join(\",\", U) : \"\");
+                        int k;
+                        if (seen.TryGetValue(key, out k)) { idx.Add(k); continue; }
+                        double[] nn = nr >= 0 && !isCol ? new double[] { (sbyte)d[nr + i * 4] / 127.0, (sbyte)d[nr + i * 4 + 1] / 127.0, (sbyte)d[nr + i * 4 + 2] / 127.0 } : null;
+                        int[] col = isCol ? new int[] { d[nr + i * 4] >= 127 ? 255 : d[nr + i * 4] * 2, d[nr + i * 4 + 1] >= 127 ? 255 : d[nr + i * 4 + 1] * 2, d[nr + i * 4 + 2] >= 127 ? 255 : d[nr + i * 4 + 2] * 2, 255 } : new int[] { 255, 255, 255, 255 };
+                        k = m.P.Count;
+                        m.Add(new int[] { P1[0], P1[1], P1[2] }, U != null ? new double[] { U[0] / 4096.0, U[1] / 4096.0 } : new double[] { 0, 0 }, col, nn);
+                        if (ob.Sk != null)
+                        {
+                            int b0 = d[fl + i * 4] >> 2, w0 = Math.Min(255, (int)Math.Round(P1[3] * 255.0 / 4096, MidpointRounding.ToEven));
+                            if (P2 != null && P2[3] != 0)
+                                m.SkinV.Add(new int[] { P1[0], P1[1], P1[2], P2[0], P2[1], P2[2], b0, U[3] >> 2, w0, Math.Min(255, (int)Math.Round(P2[3] * 255.0 / 4096, MidpointRounding.ToEven)) });
+                            else
+                                m.SkinV.Add(new int[] { P1[0], P1[1], P1[2], 0, 0, 0, b0, 255, 255, 0 });
+                        }
+                        seen[key] = k; idx.Add(k);
+                    }
+                    Strip(idx, kick, sub.Material, m.T, null, true, wind);
+                }
+        }
+
         List<Gm> ParseDyno(int o, int end)
         {
             int count = U32(o), nclips = U32(o + 4), nslots = U32(o + 8); int p = o + 12;
@@ -1617,6 +2093,28 @@ namespace CodeK
                         if (tris.Count > 0) { res[i].T = tris; res[i].Source = \"gx-dl\"; }
                     }
                 }
+            }
+            else if (Platform == 3 && recs.Count > 0 && (HasBones(recs) || PcHdr(((q + 15) & ~15), out dummyQ)))
+            {
+                int q2; List<PcObj> objs = PcDyno(q, end, recs, out q2);
+                for (int i = 0; i < recs.Count && i < objs.Count; i++)
+                {
+                    Gm m = new Gm(); m.Name = names[i]; m.Kind = \"dynamic\"; m.Scale = DynScale; m.Source = \"vif\";
+                    m.Space = names[i].ToUpper().StartsWith(\"HUD\") ? \"screen\" : \"world\";
+                    PcObjectMesh(objs[i], m);
+                    m.Generic = new List<int[]>(m.T);
+                    res.Add(m);
+                }
+                List<Clip> clips = new List<Clip>();
+                if (nclips > 0) { int c0 = q2 + nslots * 2; c0 = (c0 + 3) & ~3; clips = ParseClips(c0, end, nclips); }
+                foreach (Gm m in res)
+                    if (m.Sk != null)
+                    {
+                        foreach (Clip c in clips) if (c.NB == m.Sk.Parents.Length) m.Clips.Add(c);
+                        SolveBind(m.Sk, m.SkinV, m.Clips.Count > 0 ? m.Clips[0] : null);
+                        m.BindP = new List<double[]>();
+                        for (int v = 0; v < m.SkinV.Count; v++) m.BindP.Add(SkinPoint(m.Sk.BindWorld, m.SkinV[v]));
+                    }
             }
             else if (Platform == 3)
             {
@@ -1844,9 +2342,77 @@ fn CodeK_Init = (
     CodeK_Factory
 )
 
+global CodeK_LastRoot = undefined
+
+-- Code Lyoko: Quest for Infinity levels (what each file holds)
+global CodeK_LevelNames = #(
+    #(1, "Test sector (monster spawners)"), #(2, "Desert sector"), #(14, "Ice sector"),
+    #(100, "Odd"), #(101, "Odd (boss)"), #(102, "Ulrich"), #(103, "Ulrich (boss)"),
+    #(104, "Aelita"), #(105, "Aelita (boss)"), #(106, "Yumi"), #(107, "Yumi (boss)"),
+    #(110, "Block monster"), #(123, "William"), #(230, "HUD images"), #(245, "Gallery"))
+
+fn CodeK_LevelNumber p = (
+    -- "L104.GCN" -> 104; undefined for anything that is not a level (tin/gfx banks, CAM.BIN, packs)
+    local nm = toUpper (getFilenameFile p)
+    local ext = toLower (getFilenameType p)
+    if findItem #(".gcn", ".pc", ".psp") ext == 0 or nm.count < 2 or nm[1] != "L" do return undefined
+    local digits = substring nm 2 -1
+    for i = 1 to digits.count where findString "0123456789" digits[i] == undefined do return undefined
+    digits as integer
+)
+
+fn CodeK_LevelLabel p = (
+    local n = CodeK_LevelNumber p
+    local what = "Level " + (n as string)
+    for e in CodeK_LevelNames where e[1] == n do what = e[2]
+    local plat = case (toLower (getFilenameType p)) of (".gcn": "GameCube"; ".pc": "PC"; ".psp": "PSP"; default: "")
+    local folder = getFilenamePath p, nm = getFilenameFile p
+    local tex = if (CodeK_FindCompanion folder nm "tin.pc") != "" and (CodeK_FindCompanion folder nm "gfx.pc") != "" then "" else "  [no textures found]"
+    (getFilenameFile p) + "  " + what + "  (" + plat + ")" + tex
+)
+
+fn CodeK_ScanLevels folder recurse:true = (
+    -- every level file under folder, sorted by level number then platform
+    local found = #()
+    local dirs = #(folder)
+    local i = 1
+    while i <= dirs.count do (
+        local d = dirs[i]
+        if d[d.count] != "\\" do d += "\\"
+        for ext in #("*.gcn", "*.pc", "*.psp") do
+            for f in getFiles (d + ext) where CodeK_LevelNumber f != undefined do append found f
+        if recurse do join dirs (getDirectories (d + "*"))
+        i += 1
+    )
+    fn byLevel a b = (
+        local na = CodeK_LevelNumber a, nb = CodeK_LevelNumber b
+        if na != nb then na - nb else stricmp a b
+    )
+    qsort found byLevel
+    found
+)
+
 fn CodeK_FindCompanion folder name suffix = (
     local p = folder + name + suffix
     if doesFileExist p then p else ""
+)
+
+global CodeK_SharedMaterial = false   -- true: every object gets the level's one Multi/Sub material (old behaviour)
+
+-- the object's own material: the game material itself when it uses one, else a Multi/Sub of just the ones it
+-- uses (face material IDs stay the game's material number + 1)
+fn CodeK_ObjectMaterial mm mids objName = (
+    if mm == undefined or CodeK_SharedMaterial then mm else (
+        local ids = makeUniqueArray mids
+        sort ids
+        local subs = for i in ids collect (if i >= 1 and i <= mm.materialList.count then mm.materialList[i] else undefined)
+        if ids.count == 1 then subs[1] else (
+            local om = Multimaterial numsubs:ids.count name:(objName + "_materials")
+            om.materialIDList = ids
+            for k = 1 to ids.count do (om.materialList[k] = subs[k]; om.names[k] = if subs[k] != undefined then subs[k].name else "")
+            om
+        )
+    )
 )
 
 fn CodeK_MakeMaterial sc levelName doCull:true = (
@@ -1882,20 +2448,21 @@ fn CodeK_MakeMaterial sc levelName doCull:true = (
     mm
 )
 
-fn CodeK_ApplyNormals obj N = (
-    -- explicit per-vertex normals through Edit_Normals (requires the modify panel)
+fn CodeK_ApplyNormals obj cornerN = (
+    -- explicit game normals through Edit_Normals, one per face corner. Needs the modify panel, so it
+    -- runs after the build with redraw on. Explicit normals do not turn with Skin deformation in
+    -- 3ds Max, so for animated characters the welded, smoothed mesh is usually the better choice.
     select obj
     max modify mode
     local en = Edit_Normals()
     addModifier obj en
     modPanel.setCurrentObject en
+    classOf obj
     local nf = en.GetNumFaces node:obj
     for f = 1 to nf do (
-        local deg = en.GetFaceDegree f node:obj
-        for c = 1 to deg do (
+        for c = 1 to 3 do (
             local id = en.GetNormalID f c node:obj
-            local v = en.GetVertexID f c node:obj
-            en.SetNormal id [N[v*3-2], N[v*3-1], N[v*3]] node:obj
+            en.SetNormal id cornerN[(f - 1) * 3 + c] node:obj
             en.SetNormalExplicit id explicit:true node:obj
         )
     )
@@ -1905,40 +2472,6 @@ fn CodeK_ApplyNormals obj N = (
 fn CodeK_M3 arr b = (
     local o = (b - 1) * 12
     matrix3 [arr[o+1], arr[o+2], arr[o+3]] [arr[o+4], arr[o+5], arr[o+6]] [arr[o+7], arr[o+8], arr[o+9]] [arr[o+10], arr[o+11], arr[o+12]]
-)
-
-fn CodeK_WireBone tm childLocals sz = (
-    -- yellow wire bone: a non-renderable spline octahedron from the joint to each child (a small
-    -- diamond on end bones). Shapes draw as wire in shaded viewports and Skin takes any node as a bone.
-    local sp = SplineShape pos:[0,0,0]
-    local segs = #()
-    local targets = if childLocals.count > 0 then childLocals else #([sz, 0, 0])
-    for d in targets do (
-        local L = length d
-        if L < 1e-6 do continue
-        local ax = d / L
-        local up = if abs ax.z < 0.9 then [0,0,1] else [1,0,0]
-        local u = normalize (cross ax up)
-        local v = cross ax u
-        local r = amin #(L * 0.1, sz * 0.5)
-        local mid = ax * (L * 0.15)
-        local ring = #(mid + u * r, mid + v * r, mid - u * r, mid - v * r)
-        for k = 1 to 4 do (
-            append segs #([0,0,0], ring[k])
-            append segs #(ring[k], d)
-            append segs #(ring[k], ring[if k == 4 then 1 else k + 1])
-        )
-    )
-    for sg in segs do (
-        local si = addNewSpline sp
-        addKnot sp si #corner #line sg[1]
-        addKnot sp si #corner #line sg[2]
-    )
-    updateShape sp
-    sp.transform = tm                              -- knots were placed in the joint's local space
-    sp.render_renderable = false
-    sp.wirecolor = color 255 255 0
-    sp
 )
 
 fn CodeK_BuildBones md parentNode unitScale wireBones:false = (
@@ -1951,13 +2484,6 @@ fn CodeK_BuildBones md parentNode unitScale wireBones:false = (
     local sz = 0.06 * unitScale
     for b = 1 to nb do (
         local tm = CodeK_M3 bindArr b
-        if wireBones do (
-            local kids = for c = 1 to nb where parentIdx[c] == b - 1 collect ((CodeK_M3 bindArr c).row4 * (inverse tm))
-            local wb = CodeK_WireBone tm kids sz
-            wb.name = names[b]
-            append bones wb
-            continue
-        )
         -- length: distance to the first child, else a small default
         local len = sz
         for c = 1 to nb do if parentIdx[c] == b - 1 do (len = amax #(sz * 0.5, distance tm.row4 (CodeK_M3 bindArr c).row4); exit)
@@ -1966,7 +2492,9 @@ fn CodeK_BuildBones md parentNode unitScale wireBones:false = (
         bn.width = sz * 0.35; bn.height = sz * 0.35
         bn.boneEnable = false
         bn.transform = tm
-        bn.wirecolor = color 122 82 209
+        -- yellow bones: real Bone objects (Skin binds to them directly), thinner and yellow; else purple
+        if wireBones do (bn.width = sz * 0.2; bn.height = sz * 0.2)
+        bn.wirecolor = if wireBones then (color 255 220 0) else (color 122 82 209)
         append bones bn
     )
     for b = 1 to nb do bones[b].parent = (if parentIdx[b] >= 0 then bones[parentIdx[b] + 1] else parentNode)
@@ -1979,12 +2507,13 @@ fn CodeK_ApplySkin obj md bones vmap = (
     local sk = Skin()
     addModifier obj sk
     modPanel.setCurrentObject sk
-    for i = 1 to bones.count do skinOps.addBone sk bones[i] (if i == bones.count then 1 else 0)
-    -- map node name -> Skin bone id (do not assume list order)
+    local skinNodes = bones
+    for i = 1 to skinNodes.count do skinOps.addBone sk skinNodes[i] (if i == skinNodes.count then 1 else 0)
+    -- map Skin bone id -> our bone index (bone names are unique within a rig)
     local idOf = #()
     for i = 1 to skinOps.GetNumberBones sk do (
         local nm = skinOps.GetBoneName sk i 1
-        for b = 1 to bones.count where bones[b].name == nm do idOf[b] = i
+        for b = 1 to skinNodes.count where skinNodes[b].name == nm and idOf[b] == undefined do (idOf[b] = i; exit)
     )
     -- Skin only knows its vertex count once the stack has been evaluated (not under 'redraw off')
     classOf obj
@@ -2038,67 +2567,71 @@ fn CodeK_KeyClips sc clipIdx = (
 )
 
 fn CodeK_BuildMesh md mat parentNode doColors doNormals faceSel:undefined suffix:"" = (
-    -- faceSel: 1-based face indices to build (undefined = all). Returns #(node, vmap), where
-    -- vmap[i] is the 1-based source vertex of the node's vertex i (used for skin weights).
+    -- faceSel: 1-based face indices to build (undefined = all). Returns #(node, vmap, cornerNormals):
+    -- vmap[i] is the 1-based source vertex of the node's geometry vertex i (for skin weights).
+    -- Geometry vertices are welded where the game only split them for UV seams (same position and
+    -- normal), so 3ds Max smooths across seams; UVs and colours keep one map vertex per source vertex.
     local P = md.Positions
     local nvAll = P.count / 3
     local Fc = md.Faces
     local FM = md.FaceMats
     local UV = md.UVs
     local C = md.Colors
+    local NA = md.Normals
+    local weld = CodeK_Factory.WeldMap md          -- 0-based representative per source vertex
+    local hasN = doNormals and NA.count == P.count
     if faceSel == undefined do faceSel = for f = 1 to (Fc.count / 3) collect f
-    local remap = #(); remap[nvAll] = 0
-    local vmap = #()
-    local faces = #(); local mids = #()
+    local geoOf = #(); geoOf[nvAll] = 0
+    local mapOf = #(); mapOf[nvAll] = 0
+    local vmap = #(); local mapSrc = #()
+    local faces = #(); local mfaces = #(); local mids = #(); local cornerN = #()
     for fi in faceSel do (
-        local fv = [0, 0, 0]
+        local fv = [0, 0, 0]; local mv = [0, 0, 0]
         for k = 1 to 3 do (
             local sv = Fc[fi*3-3+k] + 1
-            if remap[sv] == undefined or remap[sv] == 0 do (append vmap sv; remap[sv] = vmap.count)
-            fv[k] = remap[sv]
+            local gv = weld[sv] + 1
+            if geoOf[gv] == undefined or geoOf[gv] == 0 do (append vmap gv; geoOf[gv] = vmap.count)
+            if mapOf[sv] == undefined or mapOf[sv] == 0 do (append mapSrc sv; mapOf[sv] = mapSrc.count)
+            fv[k] = geoOf[gv]; mv[k] = mapOf[sv]
+            if hasN do append cornerN [NA[sv*3-2], NA[sv*3-1], NA[sv*3]]
         )
-        append faces fv
+        append faces fv; append mfaces mv
         append mids (FM[fi] + 1)
     )
     local nv = vmap.count
+    local nm = mapSrc.count
     local nf = faces.count
     local verts = for i in vmap collect [P[i*3-2], P[i*3-1], P[i*3]]
     local m = mesh vertices:verts faces:faces materialIDs:mids
     m.name = md.Name + suffix
     -- UV channel 1
     meshop.setMapSupport m 1 true
-    meshop.setNumMapVerts m 1 nv
-    for i = 1 to nv do (local sv = vmap[i]; meshop.setMapVert m 1 i [UV[sv*2-1], UV[sv*2], 0])
-    for f = 1 to nf do meshop.setMapFace m 1 f faces[f]
+    meshop.setNumMapVerts m 1 nm
+    for i = 1 to nm do (local sv = mapSrc[i]; meshop.setMapVert m 1 i [UV[sv*2-1], UV[sv*2], 0])
+    for f = 1 to nf do meshop.setMapFace m 1 f mfaces[f]
     if doColors do (
         meshop.setMapSupport m 0 true
-        meshop.setNumMapVerts m 0 nv
+        meshop.setNumMapVerts m 0 nm
         meshop.setMapSupport m -2 true
-        meshop.setNumMapVerts m -2 nv
-        for i = 1 to nv do (
-            local sv = vmap[i]
+        meshop.setNumMapVerts m -2 nm
+        for i = 1 to nm do (
+            local sv = mapSrc[i]
             meshop.setMapVert m 0 i [C[sv*4-3] / 255.0, C[sv*4-2] / 255.0, C[sv*4-1] / 255.0]
             local a = C[sv*4] / 255.0
             meshop.setMapVert m -2 i [a, a, a]
         )
         for f = 1 to nf do (
-            meshop.setMapFace m 0 f faces[f]
-            meshop.setMapFace m -2 f faces[f]
+            meshop.setMapFace m 0 f mfaces[f]
+            meshop.setMapFace m -2 f mfaces[f]
         )
     )
     for f = 1 to nf do setFaceSmoothGroup m f 1
     update m
-    m.material = mat
+    m.material = CodeK_ObjectMaterial mat mids m.name
     m.parent = parentNode
     setUserProp m "codek_kind" md.Kind
     setUserProp m "codek_source" md.Source
-    if doNormals do (
-        local NA = md.Normals
-        local N = #()
-        for sv in vmap do (append N NA[sv*3-2]; append N NA[sv*3-1]; append N NA[sv*3])
-        CodeK_ApplyNormals m N
-    )
-    #(m, vmap)
+    #(m, vmap, (if hasN then cornerN else undefined))
 )
 
 fn CodeK_SplitFaces md splitMode = (
@@ -2176,7 +2709,10 @@ fn CodeK_ImportChunks sc root unitScale doStao doSona doVox doLigt doEngd = (
     made
 )
 
-fn CodeK_Import levelPath tinPath gfxPath unitScale doWorld doDyn doTex doColors doNormals doSkin:true doCull:true splitMode:2 packs:undefined wireBones:false doStao:false doSona:false doVox:false doLigt:false doEngd:false = (
+fn CodeK_Import levelPath tinPath gfxPath unitScale doWorld doDyn doTex doColors doNormals doSkin:true doCull:true splitMode:2 packs:undefined wireBones:false doStao:false doSona:false doVox:false doLigt:false doEngd:false only:undefined parts:undefined sharedMat:false = (
+    -- only: array of 1-based indices into the level's meshes (from CodeK_ListModels); imports just those,
+    -- whatever their kind, and skips the extra chunks (STAO / SONA / LIGT / ENGD)
+    -- parts: K-On! packs only, array of "pack index:model name" (from CodeK_ListPackModels); the picked models still share one rig
     local fac = CodeK_Init()
     if fac == undefined do return undefined
     -- packs: array of K-On! (Ninja FMDX) .bin paths loaded together as one character
@@ -2189,24 +2725,29 @@ fn CodeK_Import levelPath tinPath gfxPath unitScale doWorld doDyn doTex doColors
     )
     local texDir = if doTex then (folder + levelName + "_textures\\") else ""
     local t0 = timeStamp()
-    local sc = if packs == undefined then (fac.Load levelPath tinPath gfxPath texDir unitScale) else (fac.LoadPacks packs texDir unitScale)
+    local sc = if packs == undefined then (fac.Load levelPath tinPath gfxPath texDir unitScale) else if parts != undefined then (fac.LoadPackParts packs parts texDir unitScale) else (fac.LoadPacks packs texDir unitScale)
     local mat = CodeK_MakeMaterial sc levelName doCull:doCull
+    CodeK_SharedMaterial = sharedMat
     local root = Dummy name:("CodeK_" + levelName + "_" + (getFilenameType levelPath)) boxsize:[10,10,10]
+    CodeK_LastRoot = root
     setUserProp root "codek_platform" sc.Platform
     setUserProp root "codek_chunks" sc.Log
     local made = #()
     CodeK_LastScene = sc
     CodeK_LastBones = #()
     local skinJobs = #()
+    local normalJobs = #()
     local boneSets = #()                       -- per mesh index: its bones (meshes on a shared rig reuse them)
     with redraw off (
         for mi = 1 to sc.Meshes.count do (
             local md = sc.Meshes[mi]
-            if (md.Kind == "world" and doWorld) or (md.Kind == "dynamic" and doDyn) or (md.Kind == "collision" and doVox) do (
+            local wanted = if only != undefined then (findItem only mi) > 0 else ((md.Kind == "world" and doWorld) or (md.Kind == "dynamic" and doDyn) or (md.Kind == "collision" and doVox))
+            if wanted do (
                 local pieces = #()
                 for part in (CodeK_SplitFaces md splitMode) do (
                     local built = CodeK_BuildMesh md mat root doColors doNormals faceSel:part[2] suffix:part[1]
                     local obj = built[1]
+                    if built[3] != undefined do append normalJobs #(obj, built[3])
                     obj.backfacecull = doCull
                     if md.Kind == "collision" do (        -- VOX1 / collision: see-through, never rendered
                         obj.material = undefined; obj.wirecolor = color 0 180 255
@@ -2229,13 +2770,43 @@ fn CodeK_Import levelPath tinPath gfxPath unitScale doWorld doDyn doTex doColors
             )
         )
     )
-    for j in skinJobs do CodeK_ApplySkin j[1] j[2] j[3] j[4]
-    if packs == undefined do join made (CodeK_ImportChunks sc root unitScale doStao doSona doVox doLigt doEngd)
-    for obj in made where getUserProp obj "codek_hidden" == true do hide obj
+    -- one object failing must not stop the import: report it in the Listener and carry on
+    local failed = #()
+    for j in normalJobs do (                       -- before Skin: Edit_Normals is collapsed
+        try (CodeK_ApplyNormals j[1] j[2])
+        catch (append failed (j[1].name + " (normals): " + getCurrentException()); try (collapseStack j[1]) catch ())
+    )
+    for j in skinJobs do (
+        try (CodeK_ApplySkin j[1] j[2] j[3] j[4])
+        catch (append failed (j[1].name + " (skin): " + getCurrentException()))
+    )
+    if failed.count > 0 do (
+        for f in failed do format "Code K-On!: %\n" f
+        messageBox ("Imported, but " + failed.count as string + " step(s) failed (all listed in the MAXScript Listener, F11). First one:\n\n" + failed[1]) title:"Code K-On!"
+    )
+    if packs == undefined and only == undefined do join made (CodeK_ImportChunks sc root unitScale doStao doSona doVox doLigt doEngd)
+    if only == undefined do for obj in made where getUserProp obj "codek_hidden" == true do hide obj   -- picked models stay visible
     select made
     max zoomext sel all
     format "Code K-On!: % meshes, % textures from % in % ms (chunks: %)\n" made.count sc.Textures.count levelPath (timeStamp() - t0) sc.Log
     made
+)
+
+fn CodeK_ListModels levelPath unitScale = (
+    -- the level's meshes without textures: #(#(label, ...), #(1-based index, ...))
+    local fac = CodeK_Init()
+    if fac == undefined do return #(#(), #())
+    local sc = fac.Load levelPath "" "" "" unitScale
+    local labels = #(), idx = #()
+    for mi = 1 to sc.Meshes.count do (
+        local md = sc.Meshes[mi]
+        local kind = case md.Kind of ("world": "world"; "dynamic": "object"; "collision": "collision"; default: md.Kind)
+        local lab = md.Name + "  (" + kind + ", " + ((md.Faces.count / 3) as string) + " tris"
+        if md.BoneCount > 0 do lab += ", " + (md.BoneCount as string) + " bones"
+        if md.ClipNames.count > 0 do lab += ", " + (md.ClipNames.count as string) + " clips"
+        append labels (lab + ")"); append idx mi
+    )
+    #(labels, idx)
 )
 
 fn CodeK_PickPacks = (
@@ -2260,18 +2831,45 @@ fn CodeK_MatchingHair p = (
     if hairs.count > 0 then hairs[1] else undefined
 )
 
-fn CodeK_ImportPacks packList combine unitScale doTex doColors doNormals doSkin doCull splitMode wireBones:false = (
+fn CodeK_PackGroups packList combine = (
     -- combine: body/std + hair (and other parts) become one character on one rig; two full characters
     -- (body or std packs) cannot share a rig, so those are imported side by side instead
     local fulls = for p in packList where CodeK_IsFullCharacter p collect p
-    local groups = if combine and packList.count > 1 and fulls.count <= 1 then #(packList) else (
+    if combine and packList.count > 1 and fulls.count <= 1 then #(packList) else (
         if combine and fulls.count > 1 do format "Code K-On!: % full characters selected; importing each pack separately\n" fulls.count
         for p in packList collect #(p)
     )
+)
+
+fn CodeK_ListPackModels packList combine unitScale = (
+    -- the models stored in the packs, grouped as CodeK_ImportPacks would import them:
+    -- #(#(label, ...), #(#(group, "pack index:model name"), ...))
+    local fac = CodeK_Init()
+    if fac == undefined do return #(#(), #())
+    local groups = CodeK_PackGroups packList combine
+    local labels = #(), idx = #()
+    for gi = 1 to groups.count do (
+        for line in (fac.ListPackParts groups[gi]) do (
+            local f = filterString line "\t"         -- pack index, model name, triangles, bones
+            local pk = f[1] as integer
+            local lab = (getFilenameFile groups[gi][pk + 1]) + ": " + f[2] + "  (" + f[3] + " tris"
+            if f[4] != "0" do lab += ", " + f[4] + " bones"
+            append labels (lab + ")"); append idx #(gi, f[1] + ":" + f[2])
+        )
+    )
+    #(labels, idx)
+)
+
+fn CodeK_ImportPacks packList combine unitScale doTex doColors doNormals doSkin doCull splitMode wireBones:false only:undefined sharedMat:false = (
+    -- only: array of #(group, "pack index:model name") from CodeK_ListPackModels; imports just those parts
+    local groups = CodeK_PackGroups packList combine
     local made = #()
     local x = 0.0
-    for g in groups do (
-        local objs = CodeK_Import g[1] "" "" unitScale true true doTex doColors doNormals doSkin:doSkin doCull:doCull splitMode:splitMode packs:g wireBones:wireBones
+    for gi = 1 to groups.count do (
+        local g = groups[gi]
+        local sel = if only == undefined then undefined else (for e in only where e[1] == gi collect e[2])
+        if sel != undefined and sel.count == 0 do continue
+        local objs = CodeK_Import g[1] "" "" unitScale true true doTex doColors doNormals doSkin:doSkin doCull:doCull splitMode:splitMode packs:g wireBones:wireBones parts:sel sharedMat:sharedMat
         if objs != undefined and objs.count > 0 do (
             local root = objs[1].parent
             if root != undefined and groups.count > 1 do root.pos.x = x
@@ -2284,8 +2882,89 @@ fn CodeK_ImportPacks packList combine unitScale doTex doColors doNormals doSkin 
     made
 )
 
-try (destroyDialog CodeK_ImporterRollout) catch ()
+fn CodeK_ImportCamData camPath dataPath unitScale = (
+    -- CAM.BIN cameras and DATA.BIN entities. Both use one coordinate space (metres) of a level that is not
+    -- L1/L2/L14, so they come in under their own root at that space's origin, not aligned with a level mesh.
+    -- View directions use an assumed yaw/pitch convention (yaw about up from +Z, pitch down).
+    local fac = CodeK_Init()
+    if fac == undefined do return #()
+    local made = #()
+    local root = Dummy name:"CodeK_CAM_DATA (own coordinate space)" boxsize:([1,1,1] * 0.5 * unitScale)
+    append made root
+    fn toMax p unitScale = [p[1], -p[3], p[2]] * unitScale
+    if camPath != "" and doesFileExist camPath do (
+        local c = fac.LoadCam camPath
+        local zones = #()
+        for i = 1 to c.count / 10 do (
+            local o = (i - 1) * 10
+            local zone = c[o+1] as integer
+            local zi = findItem (for z in zones collect z[1]) zone
+            if zi == 0 do (
+                local zd = Dummy name:("CAM_zone_" + (formattedPrint zone format:"02d")) boxsize:([1,1,1] * 0.3 * unitScale)
+                zd.parent = root; append zones #(zone, zd); append made zd; zi = zones.count
+            )
+            local pos = toMax #(c[o+3], c[o+4], c[o+5]) unitScale
+            local yaw = c[o+6], pitch = c[o+7]
+            local f = [sin yaw * cos pitch, -(cos yaw * cos pitch), -(sin pitch)]   -- game forward (x, y, z) -> Max (x, -z, y)
+            local zax = normalize (-f)
+            local xax = if abs zax.z > 0.99 then [1,0,0] else normalize (cross [0,0,1] zax)
+            local yax = cross zax xax
+            local cam = Freecamera name:("CAM_" + (formattedPrint (i - 1) format:"03d")) fov:(radToDeg c[o+9])
+            cam.transform = matrix3 xax yax zax pos
+            cam.parent = zones[zi][2]
+            cam.wirecolor = if c[o+2] > 0 then color 255 80 80 else color 255 200 40
+            setUserProp cam "codek_zone" zone
+            setUserProp cam "codek_special" (c[o+2] > 0)
+            setUserProp cam "codek_yaw_pitch" (yaw as string + "," + pitch as string)
+            setUserProp cam "codek_zoom" c[o+8]
+            setUserProp cam "codek_speed" c[o+10]
+            append made cam
+        )
+        format "Code K-On!: % cameras in % zones from %\n" (c.count / 10) zones.count camPath
+    )
+    if dataPath != "" and doesFileExist dataPath do (
+        local d = fac.LoadDataBin dataPath
+        local secs = #()
+        local kindCol = #(color 230 80 80, color 230 160 60, color 220 210 70, color 120 200 80, color 60 190 170, color 70 150 230, color 120 100 230, color 200 90 210)
+        -- 14 values per entity: section, kind, position x3, rotation rows (game axes) x9
+        fn conv v = [v[1], -v[3], v[2]]
+        for i = 1 to d.count / 14 do (
+            local o = (i - 1) * 14
+            local sec = d[o+1] as integer, kind = d[o+2] as integer
+            local si = findItem (for x in secs collect x[1]) sec
+            if si == 0 do (
+                local sd = Dummy name:("DATA_section_" + (formattedPrint sec format:"02d")) boxsize:([1,1,1] * 0.3 * unitScale)
+                sd.parent = root; append secs #(sec, sd); append made sd; si = secs.count
+            )
+            local pt = Point name:("DATA_s" + (formattedPrint sec format:"02d") + "_k" + kind as string + "_" + (formattedPrint (i - 1) format:"03d")) size:(0.5 * unitScale) box:true cross:true
+            -- game rotation R (row vectors) to Max axes: rows conv(R0), -conv(R2), conv(R1)
+            local r0 = conv [d[o+6], d[o+7], d[o+8]], r1 = conv [d[o+9], d[o+10], d[o+11]], r2 = conv [d[o+12], d[o+13], d[o+14]]
+            pt.transform = matrix3 r0 (-r2) r1 (toMax #(d[o+3], d[o+4], d[o+5]) unitScale)
+            pt.parent = secs[si][2]; pt.wirecolor = kindCol[(mod kind 8) as integer + 1]
+            setUserProp pt "codek_kind" kind
+            append made pt
+        )
+        format "Code K-On!: % entities in % sections from %\n" (d.count / 14) secs.count dataPath
+    )
+    select made
+    max zoomext sel all
+    made
+)
+
+try (destroyDialog CodeK_ImporterRollout) catch ()           -- older versions opened a plain dialog
+try (closeRolloutFloater CodeK_ImporterFloater) catch ()
 rollout CodeK_ImporterRollout "Code K-On! Importer" width:330 (
+    local modelIdx = #(), modelsFor = ""
+    local lyFiles = #()
+    local packModelIdx = #(), packModelsFor = ""
+    group "Code Lyoko levels" (
+        edittext edLyFolder "Folder" width:250 across:2
+        button btnLyFolder "..." width:24 offset:[42,0] tooltip:"Pick the folder with the game's level files (subfolders are searched too)"
+        multiListBox lbLevels "" height:8
+        button btnLyScan "Scan folder" width:96 across:3
+        button btnLyUse "Use in Files" width:96 tooltip:"Put the selected level (and its tin/gfx) in the Files fields below and list its models. Double-click a level does the same."
+        button btnLyImport "Import selected" width:96 tooltip:"Import each selected level with the Options below, side by side"
+    )
     group "Files" (
         edittext edLevel "Level" width:250 across:2
         button btnLevel "..." width:24 offset:[42,0]
@@ -2305,13 +2984,28 @@ rollout CodeK_ImporterRollout "Code K-On! Importer" width:330 (
         checkbox chkEngd "ENGD ambient colour" checked:false tooltip:"Sets the scene's ambient colour to the level's ENGD colour"
         checkbox chkTex "Decode textures" checked:true across:2
         checkbox chkCol "Vertex colours" checked:true
-        checkbox chkNrm "Explicit game normals" checked:false across:2
+        checkbox chkNrm "Explicit game normals" checked:false tooltip:"Locks the game's normals with Edit_Normals. Off (recommended for animated characters): seams are welded and 3ds Max smooths the mesh, which follows Skin deformation" across:2
         checkbox chkSkin "Bones + Skin" checked:true across:2
-        checkbox chkWireBones "Yellow wire bones" checked:true tooltip:"Draw bones as yellow wire octahedrons (non-renderable shapes, always wireframe); off = standard 3ds Max Bone objects"
+        checkbox chkWireBones "Yellow bones" checked:true tooltip:"Standard 3ds Max Bone objects in yellow (thinner); off = the same bones in purple. Skin binds to the bones directly."
         checkbox chkCull "Backface culling" checked:true tooltip:"Draw only front faces, as the games do (materials single-sided, viewport culling on)"
+        checkbox chkSharedMat "One Multi/Sub material for the whole level" checked:false tooltip:"Off: each object gets its own material (the game material itself, or a Multi/Sub of only the materials it uses). On: every object shares one Multi/Sub holding all the level's materials."
         dropdownlist ddSplit "Split objects" items:#("Off (one object per mesh)", "By material", "By triangle set (game draw batches)") selection:2 tooltip:"Break each mesh into one object per material, or per triangle set (world group, display list, mesh set)"
     )
+    group "Models in this level" (
+        multiListBox lbModels "" height:8
+        button btnListModels "List models" width:96 across:3
+        button btnModelsAll "Select all" width:96
+        button btnModelsNone "Select none" width:96
+        checkbox chkOnly "Import only the selected models" checked:false tooltip:"Import just the models picked in this list (any kind; MWLD / DYNO / VOX1 checkboxes are ignored, STAO / SONA / LIGT / ENGD are skipped). Double-click a model to import only that one."
+    )
     button btnImport "Import" width:300 height:30
+    group "Cameras and entities (CAM.BIN / DATA.BIN)" (
+        edittext edCam "CAM" width:250 across:2
+        button btnCam "..." width:24 offset:[42,0]
+        edittext edData "DATA" width:250 across:2
+        button btnData "..." width:24 offset:[42,0]
+        button btnImportCam "Import cameras / entities (own coordinate space)" width:300 height:24
+    )
     group "K-On! character packs (.bin)" (
         listbox lbPacks "" height:5
         button btnPackAdd "Add packs..." width:96 across:3
@@ -2319,6 +3013,11 @@ rollout CodeK_ImporterRollout "Code K-On! Importer" width:330 (
         button btnPackRemove "Remove" width:96
         checkbox chkCombine "Combine into one character (body/std + hair)" checked:true across:2
         button btnPackClear "Clear list" width:70 align:#right
+        multiListBox lbPackModels "Parts" height:7
+        button btnPackList "List parts" width:96 across:3
+        button btnPackModelsAll "Select all" width:96
+        button btnPackModelsNone "Select none" width:96
+        checkbox chkPackOnly "Import only the selected parts" checked:false tooltip:"Import just the models picked in this list (body, hands, face/head, hair, instrument); picked parts from one character still share one rig. Double-click a part to import only that one."
         button btnImportPacks "Import K-On! packs" width:300 height:26
     )
     group "Animation clips (after import)" (
@@ -2346,7 +3045,7 @@ rollout CodeK_ImporterRollout "Code K-On! Importer" width:330 (
     )
     on btnLevel pressed do (
         local p = getOpenFileName caption:"Code K-On! level" types:"Levels and character packs (*.pc;*.psp;*.gcn;*.bin)|*.pc;*.psp;*.gcn;*.bin|All files (*.*)|*.*"
-        if p != undefined do (edLevel.text = p; autoFill p)
+        if p != undefined do (edLevel.text = p; autoFill p; lbModels.items = #(); modelIdx = #(); modelsFor = "")
     )
     on btnTin pressed do (
         local p = getOpenFileName caption:"Texture directory (...tin.pc), or an extra character pack (hair .bin)" types:"All files (*.*)|*.*"
@@ -2357,7 +3056,7 @@ rollout CodeK_ImporterRollout "Code K-On! Importer" width:330 (
         if p != undefined do edGfx.text = p
     )
     local packPaths = #()
-    fn refreshPacks = (lbPacks.items = for p in packPaths collect (filenameFromPath p))
+    fn refreshPacks = (lbPacks.items = for p in packPaths collect (filenameFromPath p); lbPackModels.items = #(); packModelIdx = #(); packModelsFor = "")
     on btnPackAdd pressed do (
         for p in CodeK_PickPacks() where findItem packPaths p == 0 do append packPaths p
         refreshPacks()
@@ -2373,24 +3072,117 @@ rollout CodeK_ImporterRollout "Code K-On! Importer" width:330 (
         if lbPacks.selection > 0 do (deleteItem packPaths lbPacks.selection; refreshPacks())
     )
     on btnPackClear pressed do (packPaths = #(); refreshPacks())
+    fn packKey = ((packPaths as string) + (chkCombine.checked as string))   -- the parts list belongs to this pack list + Combine setting
+    fn listPackModels = (
+        packModelIdx = #(); packModelsFor = ""; lbPackModels.items = #()
+        if packPaths.count == 0 do (messageBox "Add one or more K-On! .bin packs first." title:"Code K-On!"; return false)
+        local r = CodeK_ListPackModels packPaths chkCombine.checked spScale.value
+        lbPackModels.items = r[1]; packModelIdx = r[2]; packModelsFor = packKey()
+        true
+    )
+    fn runPackImport only:undefined = (
+        CodeK_ImportPacks packPaths chkCombine.checked spScale.value chkTex.checked chkCol.checked chkNrm.checked chkSkin.checked chkCull.checked ddSplit.selection wireBones:chkWireBones.checked only:only sharedMat:chkSharedMat.checked
+        lbClips.items = #()
+        lblClips.text = "K-On! packs carry no animation clips."
+    )
+    on btnPackList pressed do listPackModels()
+    on btnPackModelsAll pressed do lbPackModels.selection = #{1..lbPackModels.items.count}
+    on btnPackModelsNone pressed do lbPackModels.selection = #{}
+    on chkCombine changed st do (lbPackModels.items = #(); packModelIdx = #(); packModelsFor = "")
+    on lbPackModels doubleClicked i do (
+        if packModelsFor == packKey() and i <= packModelIdx.count do runPackImport only:#(packModelIdx[i])
+    )
     on btnImportPacks pressed do (
         if packPaths.count == 0 then messageBox "Add one or more K-On! .bin packs first." title:"Code K-On!"
-        else (
-            CodeK_ImportPacks packPaths chkCombine.checked spScale.value chkTex.checked chkCol.checked chkNrm.checked chkSkin.checked chkCull.checked ddSplit.selection wireBones:chkWireBones.checked
-            lbClips.items = #()
-            lblClips.text = "K-On! packs carry no animation clips."
-        )
+        else if chkPackOnly.checked then (
+            if packModelsFor != packKey() then (   -- the packs changed since the list was made: list them first
+                if listPackModels() do messageBox "Pick the parts to import in the list, then press Import K-On! packs again." title:"Code K-On!"
+            ) else (
+                local sel = lbPackModels.selection as array
+                if sel.count == 0 then messageBox "Pick one or more parts in the list (or turn off \"Import only the selected parts\")." title:"Code K-On!"
+                else runPackImport only:(for i in sel collect packModelIdx[i])
+            )
+        ) else runPackImport()
     )
-    on btnImport pressed do (
+    on btnCam pressed do (local p = getOpenFileName caption:"Cameras (CAM.BIN)" types:"CAM.BIN|*.bin|All files (*.*)|*.*"; if p != undefined do edCam.text = p)
+    on btnData pressed do (local p = getOpenFileName caption:"Entities (DATA.BIN / DATAB.BIN)" types:"DATA.BIN|*.bin|All files (*.*)|*.*"; if p != undefined do edData.text = p)
+    on btnImportCam pressed do (
+        if edCam.text == "" and edData.text == "" then messageBox "Pick a CAM.BIN and/or a DATA.BIN first." title:"Code K-On!"
+        else CodeK_ImportCamData edCam.text edData.text spScale.value
+    )
+    fn listModels = (
+        modelIdx = #(); modelsFor = ""; lbModels.items = #()
+        if not doesFileExist edLevel.text do (messageBox "Pick a level file first." title:"Code K-On!"; return false)
+        if (toLower (getFilenameType edLevel.text)) == ".bin" do (messageBox "This list is for levels (.gcn / .pc / .psp). For K-On! .bin packs, add them in the K-On! character packs section and use its Parts list." title:"Code K-On!"; return false)
+        local r = CodeK_ListModels edLevel.text spScale.value
+        lbModels.items = r[1]; modelIdx = r[2]; modelsFor = edLevel.text
+        true
+    )
+    fn runImport only:undefined = (
         if not doesFileExist edLevel.text then messageBox "Pick a level file first." title:"Code K-On!"
         else (
-            CodeK_Import edLevel.text edTin.text edGfx.text spScale.value chkWorld.checked chkDyn.checked chkTex.checked chkCol.checked chkNrm.checked doSkin:chkSkin.checked doCull:chkCull.checked splitMode:ddSplit.selection wireBones:chkWireBones.checked doStao:chkStao.checked doSona:chkSona.checked doVox:chkVox.checked doLigt:chkLigt.checked doEngd:chkEngd.checked
+            CodeK_Import edLevel.text edTin.text edGfx.text spScale.value chkWorld.checked chkDyn.checked chkTex.checked chkCol.checked chkNrm.checked doSkin:chkSkin.checked doCull:chkCull.checked splitMode:ddSplit.selection wireBones:chkWireBones.checked doStao:chkStao.checked doSona:chkSona.checked doVox:chkVox.checked doLigt:chkLigt.checked doEngd:chkEngd.checked only:only sharedMat:chkSharedMat.checked
             if CodeK_LastBones.count > 0 then (
                 local md0 = CodeK_LastScene.Meshes[CodeK_LastBones[1][1] + 1]
                 lbClips.items = for i = 1 to md0.ClipNames.count collect (md0.ClipNames[i] + "  (" + (md0.ClipFrames[i] as string) + " f)")
                 lblClips.text = (md0.ClipNames.count as string) + " clips. Keys go on the timeline back to back at 30 fps."
             ) else (lbClips.items = #(); lblClips.text = if CodeK_LastScene != undefined and CodeK_LastScene.Platform == 6 and (toLower (getFilenameType edLevel.text)) == ".bin" then "K-On! packs carry no animation clips." else "This level has no skeleton.")
         )
+    )
+    fn scanLevels = (
+        lyFiles = #(); lbLevels.items = #()
+        if not doesDirectoryExist edLyFolder.text do (messageBox "Pick the folder with the Code Lyoko level files first." title:"Code K-On!"; return false)
+        lyFiles = CodeK_ScanLevels edLyFolder.text
+        lbLevels.items = for f in lyFiles collect (CodeK_LevelLabel f)
+        if lyFiles.count == 0 do messageBox "No level files (L*.gcn / L*.pc / L*.psp) in that folder or its subfolders." title:"Code K-On!"
+        true
+    )
+    fn useLevel i = (
+        local p = lyFiles[i]
+        edLevel.text = p; autoFill p
+        listModels()
+    )
+    on btnLyFolder pressed do (
+        local d = getSavePath caption:"Folder with the Code Lyoko level files" initialDir:edLyFolder.text
+        if d != undefined do (edLyFolder.text = d; scanLevels())
+    )
+    on btnLyScan pressed do scanLevels()
+    on lbLevels doubleClicked i do (if i <= lyFiles.count do useLevel i)
+    on btnLyUse pressed do (
+        local sel = lbLevels.selection as array
+        if sel.count == 0 then messageBox "Select a level in the list." title:"Code K-On!" else useLevel sel[1]
+    )
+    on btnLyImport pressed do (
+        local sel = lbLevels.selection as array
+        if sel.count == 0 then messageBox "Select one or more levels in the list." title:"Code K-On!"
+        else (
+            local x = 0.0
+            for i in sel do (
+                edLevel.text = lyFiles[i]; autoFill lyFiles[i]
+                lbModels.items = #(); modelIdx = #(); modelsFor = ""
+                CodeK_LastRoot = undefined
+                runImport()                                   -- whole level, with the Options below
+                if sel.count > 1 and CodeK_LastRoot != undefined do CodeK_LastRoot.pos.x = x
+                x += 2.0 * spScale.value                      -- two metres apart
+            )
+        )
+    )
+    on btnListModels pressed do listModels()
+    on btnModelsAll pressed do lbModels.selection = #{1..lbModels.items.count}
+    on btnModelsNone pressed do lbModels.selection = #{}
+    on lbModels doubleClicked i do (
+        if modelsFor == edLevel.text and i <= modelIdx.count do runImport only:#(modelIdx[i])
+    )
+    on btnImport pressed do (
+        if chkOnly.checked then (
+            if modelsFor != edLevel.text then (   -- the list belongs to another level (or none yet): show this one first
+                if listModels() do messageBox "Pick the models to import in the list, then press Import again." title:"Code K-On!"
+            ) else (
+                local sel = lbModels.selection as array
+                if sel.count == 0 then messageBox "Pick one or more models in the list (or turn off \"Import only the selected models\")." title:"Code K-On!"
+                else runImport only:(for i in sel collect modelIdx[i])
+            )
+        ) else runImport()
     )
     on btnAll pressed do lbClips.selection = #{1..lbClips.items.count}
     on btnNone pressed do lbClips.selection = #{}
@@ -2403,4 +3195,10 @@ rollout CodeK_ImporterRollout "Code K-On! Importer" width:330 (
         )
     )
 )
-createDialog CodeK_ImporterRollout
+-- a rollout floater scrolls (scroll bar, mouse wheel, or drag on an empty spot) when the importer is
+-- taller than the window; the window fits the screen and can be resized
+(
+    local h = amin #(1200, (sysInfo.desktopSize[2] as integer) - 140)
+    CodeK_ImporterFloater = newRolloutFloater "Code K-On! Importer" 360 h
+    addRollout CodeK_ImporterRollout CodeK_ImporterFloater
+)

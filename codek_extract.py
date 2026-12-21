@@ -10,6 +10,8 @@ Accepted inputs (any mix, any platform):
   L*tin.pc / L*gfx.pc       texture pair     -> every texture as PNG + textures.json (materials, anim table)
   L*.cp2                    control points   -> cp2.json (groups, points, links) + cp2.obj (points and links)
   chr_*.bin                 K-On! pack       -> the pack's files in their folder tree + models + textures
+  CAM.BIN                   cameras          -> cam.json (position, zone, yaw, pitch, zoom, ...) + cam.obj
+  DATA.BIN / DATAB.BIN      entity tables    -> data.json (sections, entity kinds and positions) + data.obj + raw sections
 On Windows you can also drop files onto Extract.bat.
 """
 import argparse, glob, json, os, sys
@@ -42,6 +44,8 @@ def _kind(path):
         return 'fmdx'
     low = os.path.basename(path).lower()
     if low.endswith('.cp2'): return 'cp2'
+    if low.startswith('cam') and low.endswith('.bin'): return 'cam'
+    if low.startswith('data') and low.endswith('.bin'): return 'databin'
     if low.endswith('tin.pc'): return 'tin'
     if low.endswith('gfx.pc'): return 'gfx'
     data, e, _ = F.load(path)
@@ -196,6 +200,49 @@ def extract_cp2(path, out, quiet=False):
     return log
 
 
+# ------------------------------------------------------------------------------------------------ CAM.BIN / DATA.BIN
+def _cam_forward(yaw, pitch):
+    # assumed convention: yaw about +Y from +Z, pitch down from horizontal (degrees)
+    import math
+    y, p = math.radians(yaw), math.radians(pitch)
+    return [math.sin(y) * math.cos(p), -math.sin(p), math.cos(y) * math.cos(p)]
+
+
+def extract_cam(path, out):
+    name = os.path.basename(path).rsplit('.', 1)[0]; folder = os.path.join(out, name + '_cam'); log = []
+    cams = F.parse_cam(open(path, 'rb').read())
+    _json(os.path.join(folder, name + '.json'), cams, log)
+    lines = ['# %s: %d cameras (positions in metres, own coordinate space; lines = assumed view direction)' % (os.path.basename(path), len(cams))]
+    vi = 1
+    for zone in sorted({c['zone'] for c in cams}):
+        lines.append('o zone_%02d' % zone)
+        for c in cams:
+            if c['zone'] != zone: continue
+            f = _cam_forward(c['yaw'], c['pitch'])
+            lines.append('v %g %g %g' % tuple(c['pos'])); lines.append('v %g %g %g' % tuple(c['pos'][k] + 2 * f[k] for k in range(3)))
+            lines.append('l %d %d' % (vi, vi + 1)); vi += 2
+    _write(os.path.join(folder, name + '.obj'), '\n'.join(lines) + '\n', log)
+    return log
+
+
+def extract_databin(path, out):
+    name = os.path.basename(path).rsplit('.', 1)[0]; folder = os.path.join(out, name + '_data'); log = []
+    d = F.parse_data_bin(open(path, 'rb').read())
+    _json(os.path.join(folder, name + '.json'), d, log)
+    lines = ['# %s: entity positions per section (metres, CAM.BIN coordinate space)' % os.path.basename(path)]
+    for sec in d['sections']:
+        if not sec['entities']: continue
+        lines.append('o section_%02d' % sec['index'])
+        start = sum(len(x['entities']) for x in d['sections'][:sec['index']]) + 1
+        for e in sec['entities']: lines.append('v %g %g %g' % tuple(e['pos']))
+        lines.append('p ' + ' '.join(str(start + k) for k in range(len(sec['entities']))))
+    _write(os.path.join(folder, name + '.obj'), '\n'.join(lines) + '\n', log)
+    for i, sec in enumerate(d['sections']):
+        if sec['size']:
+            _write(os.path.join(folder, 'sections', '%02d.bin' % i), open(path, 'rb').read()[sec['offset']:sec['offset'] + sec['size']], log)
+    return log
+
+
 # ------------------------------------------------------------------------------------------------ K-On! packs
 def extract_pack(path, out, formats, cull):
     name = os.path.basename(path).rsplit('.', 1)[0]
@@ -254,6 +301,10 @@ def main(argv=None):
                 log = extract_cp2(p, out)
             elif k == 'fmdx':
                 log = extract_pack(p, out, formats, cull)
+            elif k == 'cam':
+                log = extract_cam(p, out)
+            elif k == 'databin':
+                log = extract_databin(p, out)
             else:
                 data, e, comp = F.load(p)
                 log = []

@@ -118,6 +118,11 @@ def load(path_or_bytes):
     out, e = lzss_decompress(data)
     if out is not None:
         return out, e, True
+    # stored container: u32 0 (no compression), u32 size, then the raw payload (PC L104 files)
+    if len(data) >= 8 and data[:4] == b'\0\0\0\0':
+        for e2 in ('<', '>'):
+            if struct.unpack_from(e2 + 'I', data, 4)[0] == len(data) - 8:
+                return bytes(data[8:]), e2, False
     # uncompressed: guess endian from first u32 (cp2: 100)
     e = '<' if struct.unpack_from('<I', data, 0)[0] < 0x10000 else '>'
     return bytes(data), e, False
@@ -237,18 +242,22 @@ class Mesh:
                 if sum(fn[f][i] * base[i] for i in range(3)) >= cos_c:
                     for i in range(3):
                         acc[i] += fn[f][i] * w
-            l = math.sqrt(sum(x * x for x in acc)) or 1.0
-            self.normals.append(tuple(x / l for x in acc))
+            l = math.sqrt(sum(x * x for x in acc))
+            # faces that point opposite ways can cancel out: fall back to the vertex's own direction
+            self.normals.append(tuple(x / l for x in acc) if l > 1e-9 else tuple(base))
 
 
-def _strip_to_tris(indices, kick, mat, out, positions=None, ps2=True):
+def _strip_to_tris(indices, kick, mat, out, positions=None, ps2=True, wind=None):
     """Triangle strip with PS2 ADC kicks: kick[i] true => vertex i draws no triangle.
-    A run of kicked vertices after drawn ones starts a new strip (parity resets)."""
+    Two kicked vertices in a row start a new strip (parity resets); a single kicked vertex inside a
+    strip only skips its own triangle (textured character batches use that)."""
     start = 0
     for i, idx in enumerate(indices):
         if kick[i]:
-            if i == 0 or not kick[i - 1]:
-                start = i
+            if i == 0:
+                start = 0
+            elif kick[i - 1] and (i < 2 or not kick[i - 2]):
+                start = i - 1
             continue
         k = i - start
         if k < 2:
@@ -258,6 +267,8 @@ def _strip_to_tris(indices, kick, mat, out, positions=None, ps2=True):
             continue
         if positions is not None and len({positions[a], positions[b], positions[c]}) < 3:
             continue
+        if wind is not None:                 # PC characters: per-vertex winding flag (flag byte 2, bit 0x20)
+            out.append((a, b, c, mat) if wind[i] else (b, a, c, mat)); continue
         even = (k % 2 == 0)
         out.append((b, a, c, mat) if even == ps2 else (a, b, c, mat))
 
@@ -344,6 +355,143 @@ def vif_batch_to_mesh(data, batch, mesh):
     idx = list(range(base, base + n))
     _strip_to_tris(idx, [f & 1 for f in flags], batch['material'], mesh.tris, mesh.positions)
 
+
+# --------------------------------------------------------------------------- PC: DYNO objects
+def _pc_hdr(data, o):
+    """16-byte packet header: u32 0x6000_0000 | qwc (data size in 16-byte units), u32 0, u32 ?, u32 material."""
+    w = struct.unpack_from('<I', data, o)[0]
+    return (w & 0xFFFF0000) == 0x60000000, w & 0xFFFF
+
+
+def _pc_batches(data, o, end):
+    """VIF batches in [o, end): UNPACK S-32 at VU c000 (vertex count), then UNPACK rows, then MSCNT."""
+    out = []
+    while o + 8 <= end:
+        if struct.unpack_from('<I', data, o)[0] != 0x6001C000:
+            o += 4; continue
+        n = struct.unpack_from('<I', data, o + 4)[0]; q = o + 8; rows = []
+        while q + 4 <= end:
+            imm, num, cmd = struct.unpack_from('<HBB', data, q)
+            if cmd == 0x17:
+                q += 4; break
+            if cmd & 0x60 != 0x60:
+                q += 4; continue
+            nn = num or 256
+            rows.append(dict(cmd=cmd & 0x0F, addr=imm & 0x3FF, usn=bool(imm & 0x4000), num=nn, offset=q + 4))
+            q += 4 + _vif_unpack_size(cmd & 0x0F, nn)
+        out.append(dict(offset=o, count=n, rows=sorted(rows, key=lambda r: r['addr']), end=q))
+        o = q
+    return out
+
+
+def parse_pc_dyno(data, start, end, recs):
+    """PC DYNO objects (records carry no generic faces/vertices). Per object, in record order:
+      8 slot headers (16 bytes each: u32 0x6000_0000 | qwc, 0, 0, 0); a non-empty slot is followed by
+      qwc x 16 bytes holding sub headers (0x6000_0000 | qwc, 0, ?, material) each followed by its VIF
+      batches; after the 8 slots, skinned objects store their skeleton (nbones x 8 s16 offsets, then
+      u8 parents padded to 8). Headers sit on 16-byte boundaries of the decompressed level.
+    A batch, by VU address: count, V4-8 flags (byte0 = first bone x4, byte2 bit 0x20 = winding,
+    byte3 = strip restart),
+    V4-16 position (w = first weight x4096), [V4-16 second-bone position (w = second weight x4096)],
+    V4-16 uv (x,y /4096, w = second bone x4), V4-8 normal (signed /127).
+    Returns (objects, offset after the last object)."""
+    objs = []; o = (start + 15) & ~15
+    for rc in recs:
+        subs = []
+        for slot in range(8):
+            ok, qwc = _pc_hdr(data, o)
+            if not ok or o + 16 > end:
+                return objs, o
+            region_end = o + 16 + qwc * 16; p = o + 16
+            while p + 16 <= region_end:
+                ok2, q2 = _pc_hdr(data, p)
+                if not ok2:
+                    break
+                mat = struct.unpack_from('<I', data, p + 12)[0]
+                sub_end = min(region_end, p + 16 + q2 * 16)
+                if q2:
+                    subs.append(dict(material=mat, slot=slot, batches=_pc_batches(data, p + 16, sub_end)))
+                p = sub_end
+            o = region_end
+        skel = None
+        if rc['nbones']:
+            nb = rc['nbones']
+            offs = [struct.unpack_from('<3h', data, o + i * 8) for i in range(nb)]
+            parents = [(-1 if x == 255 else x) for x in data[o + nb * 8:o + nb * 9]]
+            skel = (offs, parents, o)
+            o = (o + nb * 8 + (nb + 7) // 8 * 8 + 15) & ~15
+        objs.append(dict(subs=subs, skeleton=skel))
+    return objs, o
+
+
+def _pc_world_group(data, ob, mesh, group):
+    """PC world batch rows: V4-8 flags (byte2 bit 0x20 winding, byte3 bit 0 kick), V4-16 position
+    (absolute), V4-16 uv (/4096), V4-8 colour (PS2 scale, 0x80 = 1.0)."""
+    seen = {}
+    for sub in ob['subs']:
+        for bt in sub['batches']:
+            n = bt['count']; rows = bt['rows']
+            v8 = [r for r in rows if r['cmd'] == 0x0E]; v16 = [r for r in rows if r['cmd'] == 0x0D]
+            if not v16 or not v8:
+                continue
+            fl = [tuple(data[v8[0]['offset'] + 4 * i:v8[0]['offset'] + 4 * i + 4]) for i in range(n)]
+            P = [struct.unpack_from('<4h', data, v16[0]['offset'] + 8 * i) for i in range(n)]
+            U = [struct.unpack_from('<4h', data, v16[1]['offset'] + 8 * i) for i in range(n)] if len(v16) > 1 else None
+            C = [tuple(data[v8[-1]['offset'] + 4 * i:v8[-1]['offset'] + 4 * i + 4]) for i in range(n)] if len(v8) > 1 else None
+            idx = []
+            for i in range(n):
+                key = (P[i], U[i] if U else None, C[i] if C else None)
+                if key not in seen:
+                    seen[key] = len(mesh.positions)
+                    col = tuple(min(255, x * 2) for x in C[i]) if C else (255, 255, 255, 255)
+                    mesh.add_vertex(tuple(P[i][:3]), (U[i][0] / 4096.0, U[i][1] / 4096.0) if U else (0.0, 0.0), col)
+                idx.append(seen[key])
+            _strip_to_tris(idx, [f[3] & 1 for f in fl], sub['material'], mesh.tris, None, wind=[f[2] & 0x20 for f in fl])
+
+
+def _pc_object_mesh(data, rc, obj, mesh):
+    """Fill a Mesh from a parsed PC object; returns skin vertices (or None when unskinned)."""
+    sverts = [] if obj['skeleton'] else None
+    seen = {}
+    for sub in obj['subs']:
+        for bt in sub['batches']:
+            n = bt['count']; rows = bt['rows']
+            v8 = [r for r in rows if r['cmd'] == 0x0E]; v16 = [r for r in rows if r['cmd'] == 0x0D]
+            if not v16:
+                continue
+            get8 = lambda r: [tuple(data[r['offset'] + 4 * i:r['offset'] + 4 * i + 4]) for i in range(n)]
+            get16 = lambda r: [struct.unpack_from('<4h', data, r['offset'] + 8 * i) for i in range(n)]
+            flags = get8(v8[0]) if v8 else [(0, 0, 0, 0)] * n
+            nrm = get8(v8[-1]) if len(v8) > 1 else None
+            P1 = get16(v16[0])
+            P2 = get16(v16[1]) if len(v16) > 2 else None
+            UV = get16(v16[-1]) if len(v16) > 1 else None
+            idx = []
+            # last V4-8 row: normals on textured characters, vertex colours (PS2 scale, 0x80 = 1.0) elsewhere
+            is_col = False
+            if nrm:
+                ln = [math.sqrt(sum(((b - 256 if b > 127 else b) / 127.0) ** 2 for b in v[:3])) for v in nrm]
+                is_col = not (0.85 < sum(ln) / len(ln) < 1.15)
+            for i in range(n):
+                # strips repeat vertices: identical (positions, uv, bones, weights) become one vertex
+                key = (P1[i], P2[i] if P2 else None, UV[i] if UV else None)
+                if key in seen:
+                    idx.append(seen[key]); continue
+                seen[key] = len(mesh.positions); idx.append(seen[key])
+                uv = (UV[i][0] / 4096.0, UV[i][1] / 4096.0) if UV else (0.0, 0.0)
+                nn = tuple((b - 256 if b > 127 else b) / 127.0 for b in nrm[i][:3]) if nrm and not is_col else None
+                col = tuple(255 if x >= 127 else x * 2 for x in nrm[i][:3]) + (255,) if is_col else (255, 255, 255, 255)
+                mesh.add_vertex(tuple(P1[i][:3]), uv, col, nn)
+                if sverts is not None:
+                    b0 = flags[i][0] // 4
+                    w0 = min(255, round(P1[i][3] * 255 / 4096))
+                    if P2 is not None and P2[i][3]:
+                        sverts.append((tuple(P1[i][:3]), tuple(P2[i][:3]), b0, UV[i][3] // 4, w0, min(255, round(P2[i][3] * 255 / 4096))))
+                    else:
+                        sverts.append((tuple(P1[i][:3]), (0, 0, 0), b0, 255, 255, 0))
+            _strip_to_tris(idx, [f[3] & 1 for f in flags], sub['material'], mesh.tris, None, wind=[f[2] & 0x20 for f in flags])
+    return sverts
+
 # --------------------------------------------------------------------------- PSP: GE blocks
 def parse_ge_blocks(data, start, end):
     """Block: u32 size, u32 0, u32 material, u32 vformat, GE list ... RET(0x0B), vertices."""
@@ -352,7 +500,8 @@ def parse_ge_blocks(data, start, end):
     while p + 20 <= end:
         size, z, mat, vfmt = struct.unpack_from('<4I', data, p)
         first = struct.unpack_from('<I', data, p + 16)[0]
-        if z == 0 and 8 < size < 0x100000 and (first >> 24) == 0x1D and mat < 4096:
+        # z = offset of the next block in a world group's chain (size + 16), 0 on the last one
+        if z in (0, size + 16) and 8 < size < 0x100000 and (first >> 24) == 0x1D and mat < 4096:
             q = p + 20; prims = []
             while q + 4 <= p + 16 + size:
                 w = struct.unpack_from('<I', data, q)[0]; q += 4
@@ -548,6 +697,39 @@ def parse_mwld(data, e, ch, platform):
         mesh.source = 'ge'
         for bl in parse_ge_blocks(data, group_start, ch['end']):
             ge_block_to_mesh(data, bl, mesh)
+    if platform == 3 and nfaces:
+        # PC world levels: the face list holds only collision faces (material 0xFFFF); the drawn world
+        # is VIF packets per group, after the group table and unk1 x 64-byte records, laid out like PC
+        # DYNO objects (8 slot headers per group). Batches carry absolute positions.
+        collision = [t for t in mesh.generic_tris if t[3] == 0xFFFF]
+        mesh.positions = []; mesh.uvs = []; mesh.colors = []; mesh.normals = []; mesh.tris = []
+        mesh.extra = []
+        start = group_start + ngroups * 0x94 + unk1 * 64
+        objs, _ = parse_pc_dyno(data, start, ch['end'], [dict(nbones=0) for _ in range(ngroups)])
+        for gi, ob in enumerate(objs):
+            _pc_world_group(data, ob, mesh, gi)
+        mesh.source = 'vif'
+        mesh.meta['collision_tris'] = collision      # indices into meta['generic_vertices']
+        mesh.generic_tris = []
+    if platform == 6 and nfaces and all(t[3] == 0xFFFF for t in mesh.generic_tris):
+        # PSP world levels (L2): the face list holds only collision faces; the drawn world is GE blocks
+        # after the group table and unk1 x 64-byte records. Each group is a chain of blocks whose second
+        # header word is the offset to the next block (size + 16), 0 on the group's last block.
+        collision = list(mesh.generic_tris)
+        mesh.positions = []; mesh.uvs = []; mesh.colors = []; mesh.normals = []; mesh.tris = []
+        mesh.extra = []
+        start = group_start + ngroups * 0x94 + unk1 * 64
+        blocks = parse_ge_blocks(data, start, ch['end'])
+        gi = 0
+        for b in blocks:
+            b['group'] = gi
+            ge_block_to_mesh(data, b, mesh)
+            if struct.unpack_from('<I', data, b['offset'] + 4)[0] == 0:
+                gi += 1
+        mesh.source = 'ge'
+        mesh.meta['ge_blocks'] = blocks
+        mesh.meta['collision_tris'] = collision
+        mesh.generic_tris = []
     if not mesh.tris and verts:     # last resort: points only
         for pos, uv, col in verts:
             mesh.add_vertex(pos, uv, col)
@@ -680,7 +862,26 @@ def parse_dyno(data, e, ch, platform):
                         m.render = g          # keep GE version for reference / round-trips
     else:
         # PC: per object VIF packets terminated by MSCNT (0x17)
-        if platform == 3:
+        if platform == 3 and recs and (any(rc['nbones'] for rc in recs) or _pc_hdr(data, (q + 15) & ~15)[0]):
+            objs, q2 = parse_pc_dyno(data, q, ch['end'], recs)
+            for rc, ob in zip(recs, objs):
+                m = Mesh(rc['name'], 'dynamic'); m.scale = DYN_SCALE; m.source = 'vif'
+                m.space = 'screen' if rc['name'].upper().startswith('HUD') else 'world'
+                m.meta = dict(record=rc)
+                sverts = _pc_object_mesh(data, rc, ob, m)
+                if ob['skeleton']:
+                    offs, parents, so = ob['skeleton']
+                    m.meta['skeleton_offset'] = so
+                    m.skeleton = SK.Skeleton(parents, offs)
+                    m.skin_verts = sverts
+                m.generic_tris = list(m.tris)
+                meshes.append(m)
+            if nclips:
+                q2 += nslots * 2
+                q2 = (q2 + 3) & ~3
+                clips = SK.parse_clips(r, q2, ch['end'], nclips)
+            _finish_skins(meshes, clips)
+        elif platform == 3:
             batches = parse_vif_batches(data, q, ch['end'], e)
             groups = [[] for _ in recs] or [[]]
             gi = 0
@@ -768,13 +969,66 @@ def parse_sona(data, e, ch):
 
 
 def parse_cam(data):
-    """CAM.BIN: little-endian camera track.  Header u32 x2, then s32 16.16 fixed-point values;
-    returned as floats (layout of the key records is not fully known)."""
-    n = (len(data) - 8) // 4
-    vals = struct.unpack_from('<%di' % n, data, 8)
-    return dict(header=list(struct.unpack_from('<2I', data, 0)), values=[v / 65536.0 for v in vals])
+    """CAM.BIN (little-endian on every platform): 48-byte camera records.
+      +0  s32 x3  position (16.16, metres)           +12 u32 zone (low 16 bits; 0x10000 = special camera)
+      +16 s32     yaw (degrees, 0..359)              +20 s32 pitch (degrees, 0..359; 355 = -5)
+      +24 s16 x2  range pair (e.g. -4, 6)            +28 u32 0
+      +32 s32     zoom / distance factor (16.16)     +36 s32 flags
+      +40 f32     1.25 (field of view, radians)      +44 f32 speed / blend (1.0, 0.5, ...)
+    Positions are in the coordinate space DATA.BIN uses too (zones 0-11 march through one level about
+    210 x 290 m); that level is not L1/L2/L14, so the records are not placed into a level mesh."""
+    out = []
+    for i in range(len(data) // 48):
+        o = i * 48
+        x, y, z, zone, yaw, pitch = struct.unpack_from('<3iI2i', data, o)
+        r0, r1 = struct.unpack_from('<2h', data, o + 24)
+        zoom, flags = struct.unpack_from('<2i', data, o + 32)
+        fov, speed = struct.unpack_from('<2f', data, o + 40)
+        out.append(dict(index=i, zone=zone & 0xFFFF, special=bool(zone >> 16), pos=[x / 65536.0, y / 65536.0, z / 65536.0],
+                        yaw=yaw, pitch=pitch, range=[r0, r1], zoom=zoom / 65536.0, flags=flags,
+                        fov=round(fov, 6), speed=round(speed, 6)))
+    return out
 
-# --------------------------------------------------------------------------- TIN (texture directory)
+
+def _data_matrix(data, a):
+    """9 x s16 (4.12) rotation matrix at a, rows; None unless orthonormal with det +1 and a zero pad after."""
+    m = struct.unpack_from('>9h', data, a)
+    if not any(m) or struct.unpack_from('>H', data, a + 18)[0] != 0:
+        return None
+    M = [[m[3 * r + c] / 4096.0 for c in range(3)] for r in range(3)]
+    for r in range(3):
+        for c in range(3):
+            if abs(sum(M[r][k] * M[c][k] for k in range(3)) - (1.0 if r == c else 0.0)) > 0.05:   # stored with low precision (row lengths down to ~0.98)
+                return None
+    det = (M[0][0] * (M[1][1] * M[2][2] - M[1][2] * M[2][1]) - M[0][1] * (M[1][0] * M[2][2] - M[1][2] * M[2][0])
+           + M[0][2] * (M[1][0] * M[2][1] - M[1][1] * M[2][0]))
+    return M if abs(det - 1.0) < 0.1 else None
+
+
+def parse_data_bin(data):
+    """DATA.BIN / DATAB.BIN (big-endian on every platform): u32 count, count x u32 section sizes, sections.
+    Sections hold variable-length entity records; each placed entity has a 3x3 rotation matrix (9 x s16,
+    4.12 fixed, rows; mostly a yaw about +Y), a u16 0 pad, then s32 x3 position (16.16 metres) in the
+    CAM.BIN coordinate space. The u32 before an entity's matrix gives its kind (low 16 bits: 8, 12, 16, 17, 22
+    seen). DATAB is a variant with fewer entities in some sections. PSP files differ from PC/GCN only in
+    some rotations."""
+    n = struct.unpack_from('>I', data, 0)[0]
+    sizes = struct.unpack_from('>%dI' % n, data, 4); o = 4 + 4 * n
+    sections = []
+    for i, size in enumerate(sizes):
+        ents = []
+        for a in range(o, o + size - 32, 4):
+            M = _data_matrix(data, a)
+            if M is not None:
+                x, y, z = struct.unpack_from('>3i', data, a + 20)
+                ents.append(dict(offset=a, kind=struct.unpack_from('>I', data, a - 4)[0] & 0xFFFF,
+                                 pos=[x / 65536.0, y / 65536.0, z / 65536.0], matrix=M,
+                                 yaw=math.degrees(math.atan2(M[2][0], M[0][0]))))
+        sections.append(dict(index=i, offset=o, size=size, entities=ents))
+        o += size
+    return dict(count=n, sections=sections, tail=len(data) - o)
+
+
 def parse_tin(data, e):
     r = R(data, e)
     version, platform, nmat, nanim, ntex = (r.u32(i * 4) for i in range(5))
@@ -1172,4 +1426,12 @@ def load_scene(level_path=None, tin_path=None, gfx_path=None, cp2_path=None, dec
         sc.nodes.append(parse_cp2(cdata, ce))
     for m in sc.meshes:
         m.compute_missing_normals()
+        sk = getattr(m, 'skeleton', None)
+        if sk is not None and getattr(sk, 'parents', None):
+            # the files carry no bone names; recover the Biped names from the skeleton's structure
+            from .bonenames import bone_names
+            try:
+                sk.names = bone_names(m.name, sk.parents, [[w[0][3], w[1][3], w[2][3]] for w in sk.bind_world])
+            except Exception:
+                pass
     return sc

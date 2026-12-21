@@ -149,7 +149,7 @@ class Skeleton:
 
 
 def parse_clip(r, o):
-    """Clip header: u8 5, u8 nbones, u16 1, u32 track_bytes, u16 frames, u16 0, char name[32]."""
+    """Clip header: u8 5, u8 nbones, u8 0, u8 1, u32 track_bytes, u16 frames, u16 0, char name[32]."""
     flag, nb, one, size, nfr = r.u8(o), r.u8(o + 1), r.u16(o + 2), r.u32(o + 4), r.u16(o + 8)
     name = r.d[o + 12:o + 44].split(b'\0', 1)[0].decode('latin1')
     p = o + 44; tracks = []
@@ -169,7 +169,8 @@ def parse_clips(r, start, end, count):
     for i in range(count):
         # header sits 4 bytes past an 8-byte boundary; tolerate drift by scanning forward
         k = 0
-        while o + 44 <= end and not (r.u8(o) == 5 and r.u16(o + 2) == 1 and 0 < r.u8(o + 1) < 255) and k < 64:
+        # bytes 5, nbones, 0, 1 on every platform (the last two are single bytes, not an endian-swapped u16)
+        while o + 44 <= end and not (r.u8(o) == 5 and r.u8(o + 2) == 0 and r.u8(o + 3) == 1 and 0 < r.u8(o + 1) < 255) and k < 64:
             o += 4; k += 1
         if o + 44 > end:
             break

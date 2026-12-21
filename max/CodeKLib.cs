@@ -48,15 +48,266 @@ namespace CodeK
         public bool HasAlpha;
     }
 
+    // Bone names: the files carry none (a skeleton is offsets + parents). The characters were built on a 3ds Max
+    // Biped and keep its bone order and hierarchy, so the Biped names are recovered from the structure (same
+    // indices on Wii/GameCube, PSP and PC/PS2). Mirrors codek/bonenames.py and the editor's boneNames.
+    static class BoneNamer
+    {
+        static List<int> Kids(int[] P, int b) { List<int> o = new List<int>(); for (int c = 0; c < P.Length; c++) if (P[c] == b) o.Add(c); return o; }
+        static List<int> Chain(int[] P, int b) { List<int> o = new List<int>(); o.Add(b); for (;;) { List<int> k = Kids(P, o[o.Count - 1]); if (k.Count != 1) return o; o.Add(k[0]); } }
+        static string Side(double x, double lx) { return (x > 0) == (lx > 0) ? "L" : "R"; }
+        static string Num(int j) { return j == 0 ? "" : j.ToString(); }
+        static double Top(int[] P, double[][] w, int c)
+        {
+            double best = w[c][1]; Stack<int> st = new Stack<int>(); st.Push(c);
+            while (st.Count > 0) { int x = st.Pop(); best = Math.Max(best, w[x][1]); foreach (int k in Kids(P, x)) st.Push(k); }
+            return best;
+        }
+        static string[] Biped(int[] P, double[][] w)
+        {
+            int n = P.Length; List<int> roots = new List<int>(); for (int b = 0; b < n; b++) if (P[b] < 0) roots.Add(b);
+            if (roots.Count != 1 || n < 14) return null;
+            int root = roots[0]; List<int> k0 = Kids(P, root); if (k0.Count != 1) return null;
+            int pelvis = k0[0]; List<int> pk = Kids(P, pelvis);
+            List<int> legs = new List<int>(), ups = new List<int>();
+            foreach (int c in pk) { List<int> ch = Chain(P, c); if (ch.Count == 4 && w[ch[3]][1] < w[pelvis][1] * 0.25) legs.Add(c); }
+            foreach (int c in pk) if (!legs.Contains(c) && w[c][1] > w[pelvis][1]) ups.Add(c);
+            if (legs.Count != 2 || ups.Count == 0) return null;
+            int spine0 = ups[0]; foreach (int c in ups) if (Top(P, w, c) > Top(P, w, spine0)) spine0 = c;
+            List<int> lc = Chain(P, legs[0]); double lx = (w[lc[3]][2] - w[lc[2]][2]) >= 0 ? 1 : -1;
+            string[] N = new string[n];
+            N[root] = "Bip01"; N[pelvis] = "Bip01 Pelvis";
+            string[] legParts = { "Thigh", "Calf", "Foot", "Toe0" };
+            foreach (int c in legs) { string sd = Side(w[c][0], lx); List<int> ch = Chain(P, c); for (int i = 0; i < 4; i++) N[ch[i]] = "Bip01 " + sd + " " + legParts[i]; }
+            int bb = spine0, neck = -1; List<int> spine = new List<int>();
+            for (;;)
+            {
+                List<int> kk = Kids(P, bb); int sides = 0; foreach (int c in kk) if (Math.Abs(w[c][0] - w[bb][0]) > 30) sides++;
+                if (sides >= 2) { neck = bb; break; }
+                if (kk.Count != 1) return null;
+                spine.Add(bb); bb = kk[0];
+            }
+            for (int i = 0; i < spine.Count; i++) N[spine[i]] = "Bip01 Spine" + Num(i);
+            N[neck] = "Bip01 Neck";
+            List<int> arms = new List<int>(), heads = new List<int>();
+            foreach (int c in Kids(P, neck)) { if (Math.Abs(w[c][0] - w[neck][0]) > 30) arms.Add(c); else heads.Add(c); }
+            foreach (int h in heads)
+            {
+                N[h] = "Bip01 Head";
+                foreach (int c in Kids(P, h))
+                {
+                    double dx = w[c][0] - w[h][0], fwd = (w[c][2] - w[h][2]) * lx;
+                    string where = Math.Abs(fwd) > Math.Abs(dx) ? (fwd < 0 ? "Back" : "Front") : Side(dx, lx);
+                    List<int> ch = Chain(P, c); for (int j = 0; j < ch.Count; j++) N[ch[j]] = "Bip01 Hair " + where + Num(j);
+                }
+            }
+            string[] armParts = { "Clavicle", "UpperArm", "Forearm", "Hand" };
+            foreach (int c in arms)
+            {
+                string sd = Side(w[c][0], lx); List<int> ch = Chain(P, c);
+                for (int i = 0; i < ch.Count && i < 4; i++) N[ch[i]] = "Bip01 " + sd + " " + armParts[i];
+                if (ch.Count < 4) continue;
+                int hand = ch[3], f = 0;
+                foreach (int fc in Kids(P, hand))
+                {
+                    List<int> c2 = Chain(P, fc); double reach = 0;
+                    foreach (int x in c2) reach = Math.Max(reach, Math.Abs(w[x][0] - w[hand][0]) + Math.Abs(w[x][2] - w[hand][2]));
+                    if (reach > 2000) { for (int j = 0; j < c2.Count; j++) N[c2[j]] = "Bip01 " + sd + " Weapon" + Num(j); continue; }
+                    for (int j = 0; j < c2.Count; j++) N[c2[j]] = "Bip01 " + sd + " Finger" + f + Num(j);
+                    f++;
+                }
+            }
+            List<int> extras = new List<int>(); foreach (int c in pk) if (!legs.Contains(c) && c != spine0) extras.Add(c);
+            int t = 0;
+            foreach (int c in extras)
+            {
+                List<int> ch = Chain(P, c); if (ch.Count <= 1) continue;
+                for (int j = 0; j < ch.Count; j++) N[ch[j]] = "Bip01 Tail" + (t == 0 ? "" : (t + 1).ToString()) + Num(j);
+                t++;
+            }
+            foreach (int c in extras)
+            {
+                if (N[c] != null) continue;
+                double dx = w[c][0] - w[pelvis][0], fwd = (w[c][2] - w[pelvis][2]) * lx;
+                N[c] = "Bip01 Skirt " + (Math.Abs(dx) > 1.5 * Math.Abs(fwd) ? "Side" : (fwd > 0 ? "Front" : "Back")) + " " + Side(dx, lx);
+            }
+            return N;
+        }
+        static bool Full(string[] N) { foreach (string x in N) if (x == null) return false; return true; }
+        static string[] Table(string name, int[] P, double[][] w)
+        {
+            int n = P.Length; string up = (name ?? "").ToUpper();
+            if (n == 1) return new string[] { "Root" };
+            if (up.Contains("WINGS") && n == 11)
+            {
+                string[] N = new string[n]; N[0] = "Wings Root";
+                foreach (int c in Kids(P, 0))
+                {
+                    string sd = Side(w[c][0], 1); N[c] = "Wing " + sd + " Base";
+                    List<int> mk = Kids(P, c); if (mk.Count == 0) return null; int mid = mk[0]; N[mid] = "Wing " + sd + " Arm";
+                    List<int> k = Kids(P, mid); if (k.Count == 0) return null;
+                    int tip = k[0]; foreach (int x in k) if (Kids(P, x).Count < Kids(P, tip).Count) tip = x;
+                    N[tip] = "Wing " + sd + " Tip";
+                    foreach (int x in k) if (x != tip) { N[x] = "Wing " + sd + " Feather"; foreach (int y in Kids(P, x)) N[y] = "Wing " + sd + " Feather Tip"; }
+                }
+                return Full(N) ? N : null;
+            }
+            if (up.Contains("FAN") && n == 3)
+            {
+                string[] N = new string[n]; N[0] = "Fan Root"; foreach (int c in Kids(P, 0)) N[c] = "Fan Blade " + Side(w[c][0], 1);
+                return Full(N) ? N : null;
+            }
+            if (up.Contains("BLOCK") && n == 14)
+            {
+                string[] N = new string[n]; N[0] = "Body";
+                foreach (int c in Kids(P, 0))
+                {
+                    List<int> k = Kids(P, c); if (k.Count == 0) { N[c] = "Top"; continue; }
+                    double z = w[c][2]; string row = z > 300 ? "Front" : (z < -300 ? "Back" : "Mid"), sd = Side(w[c][0], 1);
+                    N[c] = "Leg " + row + " " + sd + " Upper"; N[k[0]] = "Leg " + row + " " + sd + " Lower";
+                }
+                return Full(N) ? N : null;
+            }
+            if (up.EndsWith("_MAN") && n == 13)
+            {
+                string[] N = new string[n]; N[0] = "Manta Root";
+                foreach (int c in Kids(P, 0))
+                {
+                    if (w[c][2] > w[0][2])
+                    {
+                        N[c] = "Manta Body";
+                        foreach (int x in Kids(P, c))
+                        {
+                            List<int> k = Chain(P, x);
+                            if (k.Count == 1) N[x] = "Manta Head";
+                            else { string sd = Side(w[x][0], 1); for (int j = 0; j < k.Count; j++) N[k[j]] = "Manta Wing " + sd + " " + (j + 1); }
+                        }
+                    }
+                    else { List<int> k = Chain(P, c); for (int j = 0; j < k.Count; j++) N[k[j]] = "Manta Tail" + Num(j); }
+                }
+                return Full(N) ? N : null;
+            }
+            return null;
+        }
+        static string[] Generic(int[] P, double[][] w)
+        {
+            int n = P.Length, nroots = 0; foreach (int p in P) if (p < 0) nroots++;
+            string[] N = new string[n];
+            for (int b = 0; b < n; b++) if (P[b] < 0) N[b] = nroots == 1 ? "Root" : "Root" + b;
+            int count = 0;
+            for (int b = 0; b < n; b++)
+            {
+                int p = P[b];
+                if (p >= 0 && N[p] != null && (Kids(P, p).Count > 1 || P[p] < 0) && N[b] == null)
+                {
+                    count++; string sd = Math.Abs(w[b][0]) < 30 ? "C" : Side(w[b][0], 1);
+                    List<int> ch = Chain(P, b); for (int j = 0; j < ch.Count; j++) N[ch[j]] = "Chain" + count.ToString("00") + " " + sd + " " + (j + 1);
+                }
+            }
+            return N;
+        }
+        // world: bind-pose world positions in game units
+        public static string[] Names(string model, int[] P, double[][] w)
+        {
+            string[] N = null;
+            try { N = Biped(P, w) ?? Table(model, P, w) ?? Generic(P, w); } catch (Exception) { N = null; }
+            if (N == null) N = new string[P.Length];
+            Dictionary<string, int> seen = new Dictionary<string, int>(); string[] o = new string[P.Length];
+            for (int b = 0; b < P.Length; b++)
+            {
+                string nm = N[b] ?? ("Bone" + b.ToString("00"));
+                if (seen.ContainsKey(nm)) { seen[nm]++; nm = nm + " " + seen[nm]; } else seen[nm] = 0;
+                o[b] = nm;
+            }
+            return o;
+        }
+    }
+
     public class Factory
     {
         public Scene Load(string level, string tin, string gfx, string texDir, double unitScale)
         {
             return new Scene(level, tin, gfx, texDir, unitScale);
         }
+        // For each vertex (0-based), the first vertex with the same position and (nearly) the same normal.
+        // The game splits vertices at UV seams; welding those for the geometry (UVs stay per corner) lets
+        // 3ds Max smooth across seams, while vertices split for hard edges (different normals) stay apart.
+        public int[] WeldMap(MeshData m)
+        {
+            int n = m.Positions.Length / 3; int[] rep = new int[n];
+            Dictionary<string, List<int>> byPos = new Dictionary<string, List<int>>();
+            float[] P = m.Positions, N = m.Normals; bool hasN = N != null && N.Length == P.Length;
+            for (int i = 0; i < n; i++)
+            {
+                string key = Math.Round(P[i * 3] * 1e4).ToString() + "," + Math.Round(P[i * 3 + 1] * 1e4) + "," + Math.Round(P[i * 3 + 2] * 1e4);
+                List<int> cands; rep[i] = i;
+                if (!byPos.TryGetValue(key, out cands)) { cands = new List<int>(); byPos[key] = cands; }
+                foreach (int j in cands)
+                {
+                    if (!hasN) { rep[i] = j; break; }
+                    double d = N[i * 3] * N[j * 3] + N[i * 3 + 1] * N[j * 3 + 1] + N[i * 3 + 2] * N[j * 3 + 2];
+                    if (d > 0.985) { rep[i] = j; break; }   // within ~10 degrees: same smooth vertex
+                }
+                if (rep[i] == i) cands.Add(i);
+            }
+            return rep;
+        }
         public Scene LoadPacks(string[] paths, string texDir, double unitScale)
         {
             return new Scene(paths, texDir, unitScale);
+        }
+        // the models (.uno) stored in K-On! packs: "pack index \t model name \t triangles \t bones" each
+        public string[] ListPackParts(string[] paths) { return Scene.ListParts(paths); }
+        // only the given parts ("pack index:model name", from ListPackParts); they still combine into one rig
+        public Scene LoadPackParts(string[] paths, string[] parts, string texDir, double unitScale)
+        {
+            return new Scene(paths, parts, texDir, unitScale);
+        }
+        // CAM.BIN (little-endian everywhere): 48-byte records. Returns 10 numbers per camera:
+        // zone, special (0/1), x, y, z (metres), yaw, pitch (degrees), zoom, fov (radians), speed.
+        public double[] LoadCam(string path)
+        {
+            byte[] d = File.ReadAllBytes(path); int n = d.Length / 48; double[] r = new double[n * 10];
+            for (int i = 0; i < n; i++)
+            {
+                int o = i * 48; uint zone = BitConverter.ToUInt32(d, o + 12);
+                r[i * 10] = zone & 0xFFFF; r[i * 10 + 1] = (zone >> 16) != 0 ? 1 : 0;
+                for (int k = 0; k < 3; k++) r[i * 10 + 2 + k] = BitConverter.ToInt32(d, o + 4 * k) / 65536.0;
+                r[i * 10 + 5] = BitConverter.ToInt32(d, o + 16); r[i * 10 + 6] = BitConverter.ToInt32(d, o + 20);
+                r[i * 10 + 7] = BitConverter.ToInt32(d, o + 32) / 65536.0;
+                r[i * 10 + 8] = BitConverter.ToSingle(d, o + 40); r[i * 10 + 9] = BitConverter.ToSingle(d, o + 44);
+            }
+            return r;
+        }
+        // DATA.BIN / DATAB.BIN (big-endian everywhere): u32 count, section sizes; an entity is a 3x3 identity block
+        // (0x10000000) then s32 x3 position (16.16 m); the u32 before it is its kind. Returns 5 numbers per entity:
+        // section, kind, x, y, z (metres).
+        public double[] LoadDataBin(string path)
+        {
+            byte[] d = File.ReadAllBytes(path); List<double> r = new List<double>();
+            Func<int, uint> be = q => (uint)((d[q] << 24) | (d[q + 1] << 16) | (d[q + 2] << 8) | d[q + 3]);
+            int n = (int)be(0), o = 4 + 4 * n;
+            for (int i = 0; i < n; i++)
+            {
+                int size = (int)be(4 + 4 * i);
+                for (int a = o; a < o + size - 32; a += 4)
+                {
+                    // 3x3 rotation (9 x s16 4.12, rows), u16 0 pad, s32 x3 position (16.16 m)
+                    double[] M = new double[9]; bool any = false;
+                    for (int k = 0; k < 9; k++) { M[k] = (short)((d[a + 2 * k] << 8) | d[a + 2 * k + 1]) / 4096.0; any |= M[k] != 0; }
+                    if (!any || d[a + 18] != 0 || d[a + 19] != 0) continue;
+                    bool ok = true;
+                    for (int rr = 0; rr < 3 && ok; rr++) for (int cc = 0; cc < 3; cc++)
+                        if (Math.Abs(M[rr * 3] * M[cc * 3] + M[rr * 3 + 1] * M[cc * 3 + 1] + M[rr * 3 + 2] * M[cc * 3 + 2] - (rr == cc ? 1 : 0)) > 0.05) { ok = false; break; }   // low-precision matrices
+                    double det = M[0] * (M[4] * M[8] - M[5] * M[7]) - M[1] * (M[3] * M[8] - M[5] * M[6]) + M[2] * (M[3] * M[7] - M[4] * M[6]);
+                    if (!ok || Math.Abs(det - 1) > 0.1) continue;
+                    r.Add(i); r.Add(be(a - 4) & 0xFFFF);
+                    for (int k = 0; k < 3; k++) r.Add((int)be(a + 20 + 4 * k) / 65536.0);
+                    for (int k = 0; k < 9; k++) r.Add(M[k]);   // 14 values per entity
+                }
+                o += size;
+            }
+            return r.ToArray();
         }
         public bool IsPack(string path)
         {
@@ -221,6 +472,9 @@ namespace CodeK
             uint le = BitConverter.ToUInt32(data, 0);
             uint bev = (uint)((data[0] << 24) | (data[1] << 16) | (data[2] << 8) | data[3]);
             int dsize;
+            // stored container: u32 0 (no compression), u32 size, then the raw payload (PC L104 files)
+            if (le == 0 && BitConverter.ToUInt32(data, 4) == data.Length - 8) { byte[] raw = new byte[data.Length - 8]; Array.Copy(data, 8, raw, 0, raw.Length); return raw; }
+            if (le == 0 && (uint)((data[4] << 24) | (data[5] << 16) | (data[6] << 8) | data[7]) == data.Length - 8) { bigEndian = true; byte[] raw = new byte[data.Length - 8]; Array.Copy(data, 8, raw, 0, raw.Length); return raw; }
             if (le == data.Length - 8) dsize = (int)BitConverter.ToUInt32(data, 4);
             else if (bev == data.Length - 8) { bigEndian = true; dsize = (data[4] << 24) | (data[5] << 16) | (data[6] << 8) | data[7]; }
             else { bigEndian = BitConverter.ToUInt32(data, 0) > 0x10000; return data; }
@@ -487,7 +741,44 @@ namespace CodeK
             List<string> r = new List<string>(); for (int i = 0; i < n; i++) r.Add(o[i] ?? ("node" + i.ToString("00"))); return r;
         }
         static bool IsFmdx(byte[] h) { return h.Length > 0x54 && h[0] == 'F' && h[1] == 'M' && h[2] == 'D' && h[3] == 'X'; }
-        void LoadFmdx(List<byte[]> packs, string texDir, double unitScale)
+        static List<byte[]> ReadPacks(string[] packPaths)
+        {
+            List<byte[]> packs = new List<byte[]>();
+            foreach (string p in packPaths)
+                if (!string.IsNullOrEmpty(p) && File.Exists(p)) { byte[] x = File.ReadAllBytes(p); if (IsFmdx(x)) packs.Add(x); }
+            if (packs.Count == 0) throw new Exception("No K-On! (FMDX) packs among the given files");
+            return packs;
+        }
+        public static string[] ListParts(string[] packPaths)
+        {
+            List<byte[]> packs = ReadPacks(packPaths); List<string> res = new List<string>();
+            for (int pk = 0; pk < packs.Count; pk++)
+            {
+                byte[] d = packs[pk]; int n0 = L32(d, 8);
+                List<string> paths = new List<string>(); List<byte[]> blobs = new List<byte[]>();
+                for (int i = 0; i < n0; i++)
+                {
+                    int b = 0x54 + i * 0x90; int off = L32(d, b + 0x80), size = L32(d, b + 0x84);
+                    byte[] x = new byte[size]; Array.Copy(d, off, x, 0, size); paths.Add(NStr(d, b)); blobs.Add(x);
+                }
+                for (int i = 0; i < paths.Count; i++)
+                {
+                    if (!paths[i].ToLower().EndsWith(".uno")) continue;
+                    int k = paths[i].LastIndexOf('/'); string fn = k < 0 ? paths[i] : paths[i].Substring(k + 1), dir = k < 0 ? "" : paths[i].Substring(0, k);
+                    List<string> names = null;
+                    for (int j = 0; j < paths.Count; j++) { int kj = paths[j].LastIndexOf('/'); if ((kj < 0 ? "" : paths[j].Substring(0, kj)) == dir && paths[j].ToLower().EndsWith(".una")) names = ParseUna(blobs[j]); }
+                    NModel m = ParseUno(blobs[i], fn.Substring(0, fn.Length - 4), names);
+                    res.Add(pk + "\t" + m.Name + "\t" + m.T.Count + "\t" + m.Parents.Count);
+                }
+            }
+            return res.ToArray();
+        }
+        public Scene(string[] packPaths, string[] parts, string texDir, double unitScale)
+        {
+            HashSet<string> only = new HashSet<string>(); if (parts != null) foreach (string p in parts) only.Add(p);
+            LoadFmdx(ReadPacks(packPaths), texDir, unitScale, only);
+        }
+        void LoadFmdx(List<byte[]> packs, string texDir, double unitScale, HashSet<string> only = null)
         {
             Platform = 6; Log = "";
             List<string> paths = new List<string>(); List<byte[]> blobs = new List<byte[]>(); List<int> packOf = new List<int>();
@@ -518,10 +809,12 @@ namespace CodeK
             for (int i = 0; i < n; i++)
             {
                 string fn = fileOf(paths[i]); if (!fn.ToLower().EndsWith(".uno")) continue;
+                if (only != null && !only.Contains(packOf[i] + ":" + fn.Substring(0, fn.Length - 4))) continue;   // part picking
                 List<string> names = null;
                 for (int j = 0; j < n; j++) if (packOf[j] == packOf[i] && dirOf(paths[j]) == dirOf(paths[i]) && paths[j].ToLower().EndsWith(".una")) names = ParseUna(blobs[j]);
                 models.Add(ParseUno(blobs[i], fn.Substring(0, fn.Length - 4), names));
             }
+            if (models.Count == 0) throw new Exception("None of the picked parts are in these packs");
             // scene-wide material ids: one per (model, material)
             List<int> matTex = new List<int>();
             foreach (NModel m in models)
@@ -583,7 +876,7 @@ namespace CodeK
                 Gm g = new Gm(); g.Name = m.Name; g.Space = "world";
                 foreach (double[] p in m.P) { g.P.Add(new int[3]); g.N.Add(new double[3]); }
                 foreach (int[] t in m.T) g.T.Add(t);
-                g.BindP = new List<double[]>(m.P); ComputeNormals(g);
+                g.BindP = new List<double[]>(m.P); ComputeNormals(g, NinjaCreaseDeg);
                 r.Positions = new float[nv * 3]; r.Normals = new float[nv * 3]; r.UVs = new float[nv * 2]; r.Colors = new int[nv * 4];
                 for (int i = 0; i < nv; i++)
                 {
@@ -597,8 +890,7 @@ namespace CodeK
                 for (int i = 0; i < m.T.Count; i++) { r.Faces[i * 3] = m.T[i][0]; r.Faces[i * 3 + 1] = m.T[i][2]; r.Faces[i * 3 + 2] = m.T[i][1]; r.FaceMats[i] = m.T[i][3]; }
                 int nb = m.Parents.Count;
                 r.BoneParents = m.Parents.ToArray(); r.BoneNames = new string[nb]; r.BoneBind = new float[nb * 12];
-                string rigName = m.Rig != null ? m.Rig.Name : m.Name;
-                for (int b = 0; b < nb; b++) { r.BoneNames[b] = rigName + "_" + m.Names[b]; Array.Copy(MaxMatrix("world", m.BindW[b], s), 0, r.BoneBind, b * 12, 12); }
+                for (int b = 0; b < nb; b++) { r.BoneNames[b] = m.Names[b]; Array.Copy(MaxMatrix("world", m.BindW[b], s), 0, r.BoneBind, b * 12, 12); }
                 r.WeightsPerVertex = 4; r.VertBones = new int[nv * 4]; r.VertWeights = new float[nv * 4];
                 for (int i = 0; i < nv; i++) for (int k = 0; k < 4; k++)
                 {
@@ -683,7 +975,7 @@ namespace CodeK
                 {
                     int fmt = u32(p), size = u32(p + 4), width = u32(p + 8), off = u32(p + 12); p += 16;
                     TexData td = new TexData(); td.Index = k; td.Format = fmt; td.Width = width;
-                    if (g != null && off + size <= g.Length)
+                    if (g != null && off >= 0 && off + size <= g.Length)   // offset 0xFFFFFFFF = unused slot (PSP L2)
                     {
                         int w, h, mips; byte[] rgba = DecodeTexture(plat, fmt, width, size, g, off, out w, out h, out mips);
                         td.Width = w; td.Height = h; td.Mips = mips;
@@ -758,9 +1050,12 @@ namespace CodeK
             {
                 int nb = m.Sk.Parents.Length;
                 r.BoneParents = (int[])m.Sk.Parents.Clone(); r.BoneNames = new string[nb]; r.BoneBind = new float[nb * 12];
+                double[][] bw = new double[nb][];
+                for (int b = 0; b < nb; b++) bw[b] = new double[] { m.Sk.BindWorld[b][3], m.Sk.BindWorld[b][7], m.Sk.BindWorld[b][11] };
+                string[] bn = BoneNamer.Names(name, m.Sk.Parents, bw);      // Biped names recovered from the structure
                 for (int b = 0; b < nb; b++)
                 {
-                    r.BoneNames[b] = name + "_Bone" + b.ToString("00");
+                    r.BoneNames[b] = bn[b];                                    // no model prefix
                     Array.Copy(MaxMatrix(m.Space, m.Sk.BindWorld[b], s), 0, r.BoneBind, b * 12, 12);
                 }
                 r.VertBones = new int[n * 2]; r.VertWeights = new float[n * 2];
@@ -794,7 +1089,8 @@ namespace CodeK
         // The game splits vertices at texture/material seams: average (angle-weighted) over every face at the
         // same position, leaving out faces more than CreaseDeg away from the vertex's own faces.
         const double CreaseDeg = 60.0;
-        static void ComputeNormals(Gm m)
+        const double NinjaCreaseDeg = 135.0;   // K-On! meshes carry no normals; spiky hair needs a wider crease
+        static void ComputeNormals(Gm m, double creaseDeg = CreaseDeg)
         {
             List<double[]> P = new List<double[]>();
             for (int i = 0; i < m.P.Count; i++) P.Add(m.BindP != null ? m.BindP[i] : new double[] { m.P[i][0], m.P[i][1], m.P[i][2] });
@@ -826,7 +1122,7 @@ namespace CodeK
                     string kk = key(P[vi]); if (!at.ContainsKey(kk)) at[kk] = new List<int[]>(); at[kk].Add(e);
                 }
             }
-            double cosC = Math.Cos(CreaseDeg * Math.PI / 180);
+            double cosC = Math.Cos(creaseDeg * Math.PI / 180);
             for (int vi = 0; vi < P.Count; vi++)
             {
                 double[] bs = new double[3];
@@ -841,22 +1137,25 @@ namespace CodeK
                         double[] g = fn[e[0]];
                         if (g[0] * bs[0] + g[1] * bs[1] + g[2] * bs[2] >= cosC) for (int i = 0; i < 3; i++) acc[i] += g[i] * cw[e[0]][e[1]];
                     }
-                double l = Math.Sqrt(acc[0] * acc[0] + acc[1] * acc[1] + acc[2] * acc[2]); if (l == 0) l = 1;
-                m.N[vi] = new double[] { acc[0] / l, acc[1] / l, acc[2] / l };
+                double l = Math.Sqrt(acc[0] * acc[0] + acc[1] * acc[1] + acc[2] * acc[2]);
+                // faces that point opposite ways can cancel out: fall back to the vertex's own direction
+                m.N[vi] = l > 1e-9 ? new double[] { acc[0] / l, acc[1] / l, acc[2] / l } : new double[] { bs[0], bs[1], bs[2] };
             }
         }
 
         // ------------------------------------------------------------- strips
-        static void Strip(List<int> idx, bool[] kick, int mat, List<int[]> outT, List<int[]> P, bool ps2)
+        static void Strip(List<int> idx, bool[] kick, int mat, List<int[]> outT, List<int[]> P, bool ps2, bool[] wind = null)
         {
             int start = 0;
             for (int i = 0; i < idx.Count; i++)
             {
-                if (kick[i]) { if (i == 0 || !kick[i - 1]) start = i; continue; }
+                // two kicked vertices in a row start a strip; a single kick only skips its own triangle
+                if (kick[i]) { if (i == 0) start = 0; else if (kick[i - 1] && (i < 2 || !kick[i - 2])) start = i - 1; continue; }
                 int k = i - start; if (k < 2) continue;
                 int a = idx[i - 2], b = idx[i - 1], c = idx[i];
                 if (a == b || b == c || a == c) continue;
-                if (Same(P[a], P[b]) || Same(P[b], P[c]) || Same(P[a], P[c])) continue;
+                if (P != null && (Same(P[a], P[b]) || Same(P[b], P[c]) || Same(P[a], P[c]))) continue;
+                if (wind != null) { if (wind[i]) outT.Add(new int[] { a, b, c, mat }); else outT.Add(new int[] { b, a, c, mat }); continue; }   // PC characters: per-vertex winding flag
                 bool even = (k % 2 == 0);
                 if (even == ps2) outT.Add(new int[] { b, a, c, mat }); else outT.Add(new int[] { a, b, c, mat });
             }
@@ -946,7 +1245,7 @@ namespace CodeK
         }
 
         // ------------------------------------------------------------- PSP GE
-        class GeBlock { public int Material, VOff, Stride, Count; public List<int[]> Prims = new List<int[]>(); }
+        class GeBlock { public int Material, VOff, Stride, Count, Next; public List<int[]> Prims = new List<int[]>(); }
 
         List<GeBlock> GeBlocks(int start, int end)
         {
@@ -954,9 +1253,10 @@ namespace CodeK
             while (p + 20 <= end)
             {
                 int size = LE32(d, p), z = LE32(d, p + 4), mat = LE32(d, p + 8), first = LE32(d, p + 16);
-                if (z == 0 && size > 8 && size < 0x100000 && ((first >> 24) & 0xFF) == 0x1D && mat >= 0 && mat < 4096 && p + 16 + size <= d.Length)
+                // z = offset of the next block in a PSP world group's chain (size + 16), 0 on the last one
+                if ((z == 0 || z == size + 16) && size > 8 && size < 0x100000 && ((first >> 24) & 0xFF) == 0x1D && mat >= 0 && mat < 4096 && p + 16 + size <= d.Length)
                 {
-                    int q = p + 20; GeBlock b = new GeBlock(); b.Material = mat;
+                    int q = p + 20; GeBlock b = new GeBlock(); b.Material = mat; b.Next = z;
                     while (q + 4 <= p + 16 + size)
                     {
                         int w = LE32(d, q); q += 4; int cmd = (w >> 24) & 0xFF;
@@ -1149,6 +1449,30 @@ namespace CodeK
                     int bi = 0;
                     foreach (GxBlock b in GxBlocks(groupStart, end)) if (b.Tag == "MWDL") { int t0 = tris.Count; GxToTris(b, nverts, tris, m.P); TriSets.Tag(tris, t0, bi++); }
                     if (tris.Count > 0) { m.T = tris; m.Source = "gx-dl"; }
+                }
+                if (Platform == 3)
+                {
+                    // PC world levels: the face list holds only collision faces; the drawn world is VIF packets
+                    // per group (8 slot headers each, like PC DYNO objects) after the group table and unk1 x 64 bytes
+                    m.P = new List<int[]>(); m.UV = new List<double[]>(); m.C = new List<int[]>(); m.N = new List<double[]>();
+                    m.T = new List<int[]>(); m.Source = "vif";
+                    List<int[]> grecs = new List<int[]>(); for (int g = 0; g < ngroups; g++) grecs.Add(new int[] { 0, 0, 0 });
+                    int after; List<PcObj> wobjs = PcDyno(groupStart + ngroups * 0x94 + U32(o + 16) * 64, end, grecs, out after);
+                    for (int gi = 0; gi < wobjs.Count; gi++) { int t0 = m.T.Count; PcWorldGroup(wobjs[gi], m); TriSets.Tag(m.T, t0, gi); }
+                }
+                if (Platform == 6 && m.T.Count == 0 && colT.Count > 0)
+                {
+                    // PSP world levels (L2): collision-only face list; the drawn world is GE block chains per
+                    // group after the group table and unk1 x 64 bytes (second header word = next block, 0 = last)
+                    m.P = new List<int[]>(); m.UV = new List<double[]>(); m.C = new List<int[]>(); m.N = new List<double[]>();
+                    m.T = new List<int[]>(); m.Source = "ge";
+                    int gi = 0, t0 = 0;
+                    foreach (GeBlock b in GeBlocks(groupStart + ngroups * 0x94 + U32(o + 16) * 64, end))
+                    {
+                        GeToMesh(b, m);
+                        if (b.Next == 0) { TriSets.Tag(m.T, t0, gi++); t0 = m.T.Count; }
+                    }
+                    if (t0 < m.T.Count) TriSets.Tag(m.T, t0, gi);
                 }
             }
             else if (Platform == 3) { m.Source = "vif"; int bi = 0; foreach (VifBatch b in VifBatches(groupStart, end)) { int t0 = m.T.Count; VifToMesh(b, m); TriSets.Tag(m.T, t0, bi++); } }
@@ -1464,7 +1788,7 @@ namespace CodeK
             for (int i = 0; i < count; i++)
             {
                 int k = 0;
-                while (o + 44 <= end && !(d[o] == 5 && U16(o + 2) == 1 && d[o + 1] > 0 && d[o + 1] < 255) && k < 64) { o += 4; k++; }
+                while (o + 44 <= end && !(d[o] == 5 && d[o + 2] == 0 && d[o + 3] == 1 && d[o + 1] > 0 && d[o + 1] < 255) && k < 64) { o += 4; k++; }
                 if (o + 44 > end) break;
                 if (first < 0) first = o;
                 Clip c = new Clip(); c.NB = d[o + 1]; c.Frames = U16(o + 8); int size = U32(o + 4);
@@ -1486,6 +1810,157 @@ namespace CodeK
         }
 
         // ------------------------------------------------------------- DYNO
+        // ------------------------------------------------------------- PC DYNO objects
+        // Per object: 8 slot headers (u32 0x6000_0000|qwc, 0, 0, 0; a non-empty slot holds sub headers
+        // [0x6000_0000|qwc, 0, ?, material] each followed by VIF batches), then the skeleton of skinned
+        // objects. Batch rows by VU address: count, V4-8 flags (byte0 = bone0*4, byte2&0x20 = winding, byte3 = strip kick),
+        // V4-16 pos (w = weight0*4096), [V4-16 pos2 (w = weight1*4096)], V4-16 uv (/4096, w = bone1*4), V4-8 normal.
+        class PcBatch { public int Count; public List<int[]> Rows = new List<int[]>(); }   // row: cmd, addr, offset
+        class PcSub { public int Material; public List<PcBatch> Batches = new List<PcBatch>(); }
+        class PcObj { public List<PcSub> Subs = new List<PcSub>(); public Skel Sk; }
+        int dummyQ;
+        static bool HasBones(List<int[]> recs) { foreach (int[] r in recs) if (r[2] > 0) return true; return false; }
+        uint LE32(int o) { return (uint)(d[o] | (d[o + 1] << 8) | (d[o + 2] << 16) | (d[o + 3] << 24)); }
+        short LES16(int o) { return (short)(d[o] | (d[o + 1] << 8)); }
+        bool PcHdr(int o, out int qwc)
+        {
+            qwc = 0; if (o + 4 > d.Length) return false;
+            uint w = LE32(o); qwc = (int)(w & 0xFFFF); return (w & 0xFFFF0000u) == 0x60000000u;
+        }
+        List<PcBatch> PcBatches(int o, int end)
+        {
+            List<PcBatch> res = new List<PcBatch>();
+            while (o + 8 <= end)
+            {
+                if (LE32(o) != 0x6001C000u) { o += 4; continue; }
+                PcBatch b = new PcBatch(); b.Count = (int)LE32(o + 4); int q = o + 8;
+                while (q + 4 <= end)
+                {
+                    int imm = d[q] | (d[q + 1] << 8), num = d[q + 2] == 0 ? 256 : d[q + 2], cmd = d[q + 3];
+                    if (cmd == 0x17) { q += 4; break; }
+                    if ((cmd & 0x60) != 0x60) { q += 4; continue; }
+                    b.Rows.Add(new int[] { cmd & 0xF, imm & 0x3FF, q + 4 }); q += 4 + UnpackSize(cmd & 0xF, num);
+                }
+                b.Rows.Sort((x, y) => x[1].CompareTo(y[1]));
+                res.Add(b); o = q;
+            }
+            return res;
+        }
+        List<PcObj> PcDyno(int start, int end, List<int[]> recs, out int after)
+        {
+            List<PcObj> objs = new List<PcObj>(); int o = (start + 15) & ~15; after = o;
+            foreach (int[] rc in recs)
+            {
+                PcObj ob = new PcObj();
+                for (int slot = 0; slot < 8; slot++)
+                {
+                    int qwc; if (!PcHdr(o, out qwc) || o + 16 > end) { after = o; return objs; }
+                    int rend = o + 16 + qwc * 16, p = o + 16;
+                    while (p + 16 <= rend)
+                    {
+                        int q2; if (!PcHdr(p, out q2)) break;
+                        int mat = (int)LE32(p + 12), send = Math.Min(rend, p + 16 + q2 * 16);
+                        if (q2 > 0) { PcSub sb = new PcSub(); sb.Material = mat; sb.Batches = PcBatches(p + 16, send); ob.Subs.Add(sb); }
+                        p = send;
+                    }
+                    o = rend;
+                }
+                int nb = rc[2];
+                if (nb > 0)
+                {
+                    Skel sk = new Skel(); sk.Off = new double[nb][]; sk.Len = new double[nb]; sk.Parents = new int[nb];
+                    for (int b = 0; b < nb; b++)
+                    {
+                        sk.Off[b] = new double[] { LES16(o + b * 8), LES16(o + b * 8 + 2), LES16(o + b * 8 + 4) };
+                        sk.Len[b] = Math.Sqrt(sk.Off[b][0] * sk.Off[b][0] + sk.Off[b][1] * sk.Off[b][1] + sk.Off[b][2] * sk.Off[b][2]);
+                        sk.Parents[b] = d[o + nb * 8 + b] == 255 ? -1 : d[o + nb * 8 + b];
+                    }
+                    ob.Sk = sk; o = (o + nb * 8 + (nb + 7) / 8 * 8 + 15) & ~15;
+                }
+                objs.Add(ob);
+            }
+            after = o; return objs;
+        }
+        void PcWorldGroup(PcObj ob, Gm m)
+        {
+            // world rows: V4-8 flags (byte2&0x20 winding, byte3 kick), V4-16 position, V4-16 uv (/4096), V4-8 colour (0x80 = 1.0)
+            Dictionary<string, int> seen = new Dictionary<string, int>();
+            foreach (PcSub sub in ob.Subs)
+                foreach (PcBatch bt in sub.Batches)
+                {
+                    int n = bt.Count; List<int[]> v8 = new List<int[]>(), v16 = new List<int[]>();
+                    foreach (int[] r in bt.Rows) { if (r[0] == 0xE) v8.Add(r); else if (r[0] == 0xD) v16.Add(r); }
+                    if (v16.Count == 0 || v8.Count == 0) continue;
+                    int fl = v8[0][2], cl = v8.Count > 1 ? v8[v8.Count - 1][2] : -1, ps = v16[0][2], uo = v16.Count > 1 ? v16[1][2] : -1;
+                    List<int> idx = new List<int>(); bool[] kick = new bool[n], wind = new bool[n];
+                    for (int i = 0; i < n; i++)
+                    {
+                        kick[i] = (d[fl + i * 4 + 3] & 1) != 0; wind[i] = (d[fl + i * 4 + 2] & 0x20) != 0;
+                        int[] P = { LES16(ps + i * 8), LES16(ps + i * 8 + 2), LES16(ps + i * 8 + 4), LES16(ps + i * 8 + 6) };
+                        int[] U = uo >= 0 ? new int[] { LES16(uo + i * 8), LES16(uo + i * 8 + 2), LES16(uo + i * 8 + 4), LES16(uo + i * 8 + 6) } : null;
+                        int[] C = cl >= 0 ? new int[] { d[cl + i * 4], d[cl + i * 4 + 1], d[cl + i * 4 + 2], d[cl + i * 4 + 3] } : null;
+                        string key = string.Join(",", P) + "|" + (U != null ? string.Join(",", U) : "") + "|" + (C != null ? string.Join(",", C) : "");
+                        int k;
+                        if (!seen.TryGetValue(key, out k))
+                        {
+                            k = m.P.Count; seen[key] = k;
+                            int[] col = C != null ? new int[] { Math.Min(255, C[0] * 2), Math.Min(255, C[1] * 2), Math.Min(255, C[2] * 2), Math.Min(255, C[3] * 2) } : new int[] { 255, 255, 255, 255 };
+                            m.Add(new int[] { P[0], P[1], P[2] }, U != null ? new double[] { U[0] / 4096.0, U[1] / 4096.0 } : new double[] { 0, 0 }, col, null);
+                        }
+                        idx.Add(k);
+                    }
+                    Strip(idx, kick, sub.Material, m.T, null, true, wind);
+                }
+        }
+        void PcObjectMesh(PcObj ob, Gm m)
+        {
+            Dictionary<string, int> seen = new Dictionary<string, int>();
+            if (ob.Sk != null) m.Sk = ob.Sk;
+            foreach (PcSub sub in ob.Subs)
+                foreach (PcBatch bt in sub.Batches)
+                {
+                    int n = bt.Count; List<int[]> v8 = new List<int[]>(), v16 = new List<int[]>();
+                    foreach (int[] r in bt.Rows) { if (r[0] == 0xE) v8.Add(r); else if (r[0] == 0xD) v16.Add(r); }
+                    if (v16.Count == 0) continue;
+                    int fl = v8.Count > 0 ? v8[0][2] : -1, nr = v8.Count > 1 ? v8[v8.Count - 1][2] : -1;
+                    int p1 = v16[0][2], p2 = v16.Count > 2 ? v16[1][2] : -1, uv = v16.Count > 1 ? v16[v16.Count - 1][2] : -1;
+                    // last V4-8 row: normals on textured characters, vertex colours (0x80 = 1.0) elsewhere
+                    bool isCol = false;
+                    if (nr >= 0)
+                    {
+                        double sl = 0;
+                        for (int i = 0; i < n; i++) { double a0 = (sbyte)d[nr + i * 4] / 127.0, a1 = (sbyte)d[nr + i * 4 + 1] / 127.0, a2 = (sbyte)d[nr + i * 4 + 2] / 127.0; sl += Math.Sqrt(a0 * a0 + a1 * a1 + a2 * a2); }
+                        sl /= n; isCol = !(sl > 0.85 && sl < 1.15);
+                    }
+                    List<int> idx = new List<int>(); bool[] kick = new bool[n], wind = new bool[n];
+                    for (int i = 0; i < n; i++)
+                    {
+                        wind[i] = fl >= 0 && (d[fl + i * 4 + 2] & 0x20) != 0;
+                        int[] P1 = { LES16(p1 + i * 8), LES16(p1 + i * 8 + 2), LES16(p1 + i * 8 + 4), LES16(p1 + i * 8 + 6) };
+                        int[] P2 = p2 >= 0 ? new int[] { LES16(p2 + i * 8), LES16(p2 + i * 8 + 2), LES16(p2 + i * 8 + 4), LES16(p2 + i * 8 + 6) } : null;
+                        int[] U = uv >= 0 ? new int[] { LES16(uv + i * 8), LES16(uv + i * 8 + 2), LES16(uv + i * 8 + 4), LES16(uv + i * 8 + 6) } : null;
+                        kick[i] = fl >= 0 && (d[fl + i * 4 + 3] & 1) != 0;
+                        string key = string.Join(",", P1) + "|" + (P2 != null ? string.Join(",", P2) : "") + "|" + (U != null ? string.Join(",", U) : "");
+                        int k;
+                        if (seen.TryGetValue(key, out k)) { idx.Add(k); continue; }
+                        double[] nn = nr >= 0 && !isCol ? new double[] { (sbyte)d[nr + i * 4] / 127.0, (sbyte)d[nr + i * 4 + 1] / 127.0, (sbyte)d[nr + i * 4 + 2] / 127.0 } : null;
+                        int[] col = isCol ? new int[] { d[nr + i * 4] >= 127 ? 255 : d[nr + i * 4] * 2, d[nr + i * 4 + 1] >= 127 ? 255 : d[nr + i * 4 + 1] * 2, d[nr + i * 4 + 2] >= 127 ? 255 : d[nr + i * 4 + 2] * 2, 255 } : new int[] { 255, 255, 255, 255 };
+                        k = m.P.Count;
+                        m.Add(new int[] { P1[0], P1[1], P1[2] }, U != null ? new double[] { U[0] / 4096.0, U[1] / 4096.0 } : new double[] { 0, 0 }, col, nn);
+                        if (ob.Sk != null)
+                        {
+                            int b0 = d[fl + i * 4] >> 2, w0 = Math.Min(255, (int)Math.Round(P1[3] * 255.0 / 4096, MidpointRounding.ToEven));
+                            if (P2 != null && P2[3] != 0)
+                                m.SkinV.Add(new int[] { P1[0], P1[1], P1[2], P2[0], P2[1], P2[2], b0, U[3] >> 2, w0, Math.Min(255, (int)Math.Round(P2[3] * 255.0 / 4096, MidpointRounding.ToEven)) });
+                            else
+                                m.SkinV.Add(new int[] { P1[0], P1[1], P1[2], 0, 0, 0, b0, 255, 255, 0 });
+                        }
+                        seen[key] = k; idx.Add(k);
+                    }
+                    Strip(idx, kick, sub.Material, m.T, null, true, wind);
+                }
+        }
+
         List<Gm> ParseDyno(int o, int end)
         {
             int count = U32(o), nclips = U32(o + 4), nslots = U32(o + 8); int p = o + 12;
@@ -1588,6 +2063,28 @@ namespace CodeK
                         if (tris.Count > 0) { res[i].T = tris; res[i].Source = "gx-dl"; }
                     }
                 }
+            }
+            else if (Platform == 3 && recs.Count > 0 && (HasBones(recs) || PcHdr(((q + 15) & ~15), out dummyQ)))
+            {
+                int q2; List<PcObj> objs = PcDyno(q, end, recs, out q2);
+                for (int i = 0; i < recs.Count && i < objs.Count; i++)
+                {
+                    Gm m = new Gm(); m.Name = names[i]; m.Kind = "dynamic"; m.Scale = DynScale; m.Source = "vif";
+                    m.Space = names[i].ToUpper().StartsWith("HUD") ? "screen" : "world";
+                    PcObjectMesh(objs[i], m);
+                    m.Generic = new List<int[]>(m.T);
+                    res.Add(m);
+                }
+                List<Clip> clips = new List<Clip>();
+                if (nclips > 0) { int c0 = q2 + nslots * 2; c0 = (c0 + 3) & ~3; clips = ParseClips(c0, end, nclips); }
+                foreach (Gm m in res)
+                    if (m.Sk != null)
+                    {
+                        foreach (Clip c in clips) if (c.NB == m.Sk.Parents.Length) m.Clips.Add(c);
+                        SolveBind(m.Sk, m.SkinV, m.Clips.Count > 0 ? m.Clips[0] : null);
+                        m.BindP = new List<double[]>();
+                        for (int v = 0; v < m.SkinV.Count; v++) m.BindP.Add(SkinPoint(m.Sk.BindWorld, m.SkinV[v]));
+                    }
             }
             else if (Platform == 3)
             {

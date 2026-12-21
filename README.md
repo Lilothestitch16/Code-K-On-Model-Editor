@@ -10,7 +10,7 @@ Reverse-engineered tools for two engines:
 |---|---|---|
 | Extractor CLI | `codek_tool.py` + `codek/` | Decompress, inspect, decode textures to PNG, re-inject textures, convert levels to GLB / glTF / FBX / DAE / SMD / OBJ |
 | 3ds Max importer | `max/CodeK_Importer.ms` | Native MaxScript; meshes, UVs, vertex colour + alpha, normals, Multi/Sub materials with decoded textures, Bone hierarchy, Skin modifier with the game's weights, and any animation clips keyed on the timeline |
-| Model editor | `editor/Code_K-On_Model_Editor.html` | Browser viewer/editor: play the clips, show the skeleton, move vertices (skinned ones too), edit UV/colour/normal, swap textures and material assignments, save the game files, export all six formats with skin and animation |
+| Model editor | `editor/Code_K-On_Model_Editor.html` | Browser viewer/editor: play the clips, show the skeleton, move vertices (skinned ones too), edit UV/colour/normal, swap textures and material assignments, save the game files, export all six formats with skin and animation, plus Wii BRRES (MDL0 v9 + TEX0 + CHR0) |
 
 Python 3.8+ only needs the standard library (Pillow is used if present).
 
@@ -30,6 +30,10 @@ python codek_tool.py textures chr_MU_body01.bin -o tex
 python codek_tool.py inject-pack chr_MU_body01.bin mugi_body01 new.png -o chr_MU_body01_new.bin
 ```
 
+**K-On! normals:** the K-On! files store no normals (no PSP vertex format in them has a normal field; the game draws the characters unlit), so every tool computes them from the geometry: averaged over faces at the same position, with a 135 degree crease so spiky hair shades smoothly while the inward copies of two-sided hair cards stay apart. (Code Lyoko models use 60 degrees.)
+
+**Normals in 3ds Max:** the game splits vertices wherever the UVs have a seam. The importer welds the geometry back together where position and normal match (UVs and colours keep their own map vertices), so 3ds Max smooths across UV seams, while vertices the game split for a hard edge stay apart. *Explicit game normals* additionally locks the game's normals per face corner with Edit_Normals (applied after the build, before Skin). Explicit normals do not turn with Skin deformation in 3ds Max, so leave it off for animated characters.
+
 **Level chunks (3ds Max):** the Options group has one checkbox per level chunk:
 * *MWLD world mesh* and *DYNO objects* (on by default) import the world and the characters/objects.
 * *STAO scenery prototypes* adds a `STAO_prototypes` group with one marker per static-object prototype. Their geometry and placement are not decoded yet, so the markers sit at the level root.
@@ -38,9 +42,19 @@ python codek_tool.py inject-pack chr_MU_body01.bin mugi_body01 new.png -o chr_MU
 * *LIGT lights* adds an Omni light per LIGT record with the game's colour, switched off and lined up under `LIGT_lights`. The raw position is kept in each light's user properties (`codek_raw_position`) because the mapping onto the world is not solved.
 * *ENGD ambient colour* sets the scene's ambient colour to the level's ENGD colour (L2 37,42,79; character levels 158,158,158).
 
-**Yellow wire bones (3ds Max):** with *Yellow wire bones* on (the default), each bone is a yellow, non-renderable spline octahedron from its joint to each child (a small diamond on end bones), so the skeleton stays visible as wireframe in shaded viewports. The Skin modifier and clip keying use them like normal bones. Turn it off for standard 3ds Max Bone objects.
+**Yellow bones (3ds Max):** with *Yellow bones* on (the default), the skeleton is standard 3ds Max Bone objects drawn thin and yellow; off gives the same bones in purple. Either way Skin binds to the bones directly, and the clips key the bones themselves. Bone names have no model prefix (`Bip01 L Thigh`, not `PLAY_ODD_Bip01 L Thigh`); when a level has several rigs (Odd and his wireframe copy, the William variants) their bones share names, each rig under its own model.
 
 **K-On! packs in 3ds Max:** the importer has a *K-On! character packs (.bin)* section. *Add packs...* opens a multi-select file dialog (body, hair, std, instruments). *Add matching hair* adds `chr_XX_hair*.bin` for each body or std pack. With *Combine into one character* on, body/std + hair come in as one character on one rig, with the face expressions as hidden objects. If more than one full character (a `body` or `std` pack) is in the list, each pack is imported on its own instead, one metre apart. The Options above (scale, textures, colours, normals, Bones + Skin, culling, Split objects) apply. A single `.bin` can still be picked in the Level field.
+
+**Materials (3ds Max):** each game material becomes its own Standard material (`<level>_matNN`, textured, single- or double-sided per the culling option). Objects are not given one merged material: an object that uses one game material gets that material itself, and an object with several (with *Split objects* set to *By triangle set* or *Off*) gets its own Multi/Sub (`<object>_materials`) holding only the materials it uses, with the faces keeping the game's material number + 1 as their ID. Objects that use the same game material share it. *One Multi/Sub material for the whole level* restores the old behaviour, where every object shares one Multi/Sub holding all of the level's materials.
+
+**Importer window (3ds Max):** the importer opens in a rollout floater sized to fit the screen; when its sections are taller than the window, scroll with the scroll bar, the mouse wheel, or by dragging an empty spot of the panel. The window can be resized.
+
+**Code Lyoko levels (3ds Max):** the importer's *Code Lyoko levels* section lists every level file in a folder and its subfolders (`L*.gcn`, `L*.pc`, `L*.psp`), sorted by level, with what it holds and its platform, for example `L104  Aelita  (GameCube)` or `L2  Desert sector  (PSP)`; a level whose `tin.pc` / `gfx.pc` aren't next to it is marked `[no textures found]`. Names: L1 test sector, L2 Desert sector, L14 Ice sector, L100/L101 Odd (and boss), L102/L103 Ulrich, L104/L105 Aelita, L106/L107 Yumi, L110 Block monster, L123 William, L230 HUD images, L245 gallery; any other level shows as `Level N`. *Use in Files* (or double-clicking a level) fills the Level / TIN / GFX fields and lists its models for single-model import. *Import selected* imports each selected level whole with the Options, two metres apart.
+
+**Importing single models (3ds Max):** the importer's *Models in this level* section lists every model in the picked level (`.gcn`, `.pc` or `.psp`) with its kind, triangle count, bones and clips, for example `PLAY_AELITA (object, 1546 tris, 48 bones, 55 clips)` or `World_01_collision`. Press *List models*, pick one or more, turn on *Import only the selected models* and press *Import*; or double-click a model to import just that one. Only those models come in (with their textures, bones, skin and clips), whatever the MWLD / DYNO / VOX1 checkboxes say, and the extra chunks (STAO, SONA, LIGT, ENGD) are skipped. The `.cp2` file holds control points, not models, so it isn't listed.
+
+**Importing single K-On! parts (3ds Max):** the *K-On! character packs* section has a *Parts* list. After adding packs, press *List parts* to see the models stored in them, for example `chr_MU_body01: C03_MU_body01 (911 tris, 100 bones)`, `C03_MU_Rhand01`, `C03_MU_Lhand01`, `chr_MU_hair02: C03_MU_hair02`, or a std pack's `C04_AZ_guitar`, `C04_AZ_face` and `C04_AZ_hair05`. Pick some, turn on *Import only the selected parts* and press *Import K-On! packs*, or double-click a part to import just that one. Picked parts of one character still combine onto one rig (body + hair, body without hands, and so on); a part imported alone gets its own rig. A picked face still comes in as head, face and outline with the expressions hidden. The list follows *Combine into one character*: with several full characters, each pack's parts import separately, one metre apart. Selecting every part gives exactly the same result as a normal import.
 
 **Splitting objects (3ds Max):** the importer's *Split objects* list breaks each mesh into several objects. *By material* (the default) gives one object per material (`World_01_mat12`). *By triangle set* gives one object per game draw batch: a world group on big levels (37 on L2), a display-list block on characters and objects, a mesh set on Mugi's packs (`_set03`). *Off* keeps one object per mesh. Skinned pieces each get their own Skin modifier on the shared bones, with the original weights.
 
@@ -49,6 +63,26 @@ python codek_tool.py inject-pack chr_MU_body01.bin mugi_body01 new.png -o chr_MU
 **Faces and outlines (Ninja std packs):** each face stores every expression at once. The tools split it: `<model>_face` (neutral face with the eyes) is shown, `smile_face`, `failure_face` and `hi_face` (blush) come in as hidden meshes on the same rig, so you switch an expression by toggling visibility. `*_OL` nodes are inverted-hull cartoon outlines; they become `<model>_outline` meshes with one-sided materials, so they only draw as a rim when culling is on.
 
 In 3ds Max pick the body `.bin` as the level; the TIN and GFX fields can each hold an extra pack (a matching `_hair` pack is filled in automatically) and they import as one rigged mesh. In the editor open one pack, or a body and its hair together: the file panel then offers the combined character, and saving writes each `.bin` back separately.
+
+**Bone names.** The game files store no bone names: a skeleton is only offsets and parents, the same bone indices on Wii/GameCube, PSP and PC (the PC files use the PS2's VIF layout; no PS2 discs were checked). The characters were built on a 3ds Max Biped and keep its bone order and hierarchy exactly, so the tools recover Biped's own names from the structure (`codek/bonenames.py`, mirrored in the editor and `CodeKLib.cs`; the three give identical names on all 45 skinned models checked):
+
+| Rig | Names |
+| --- | --- |
+| Characters (Odd, Ulrich, Aelita, Yumi, William and their boss / wireframe copies) | `Bip01`, `Bip01 Pelvis`, `Bip01 L Thigh` / `Calf` / `Foot` / `Toe0` (and R), `Bip01 Spine`, `Bip01 Spine1`, `Bip01 Neck` (the clavicles' parent, at shoulder height), `Bip01 Head`, `Bip01 L Clavicle` / `UpperArm` / `Forearm` / `Hand`, `Bip01 L Finger0` + `Finger01` (thumb) to `Finger4` + `Finger41` (Odd has four fingers per hand) |
+| Extras | Odd's tail `Bip01 Tail`-`Tail3`; Aelita's skirt `Bip01 Skirt Side L` / `Front L` / `Back L` (and R); Yumi's hair `Bip01 Hair Back`, `Hair L`, `Hair R`, `Hair R1`; William2's sword `Bip01 L Weapon`-`Weapon2` |
+| Other rigs | Aelita's wings `Wings Root`, `Wing L Base` / `Arm` / `Tip` / `Feather` / `Feather Tip`; Yumi's fan `Fan Root`, `Fan Blade L` / `R`; the Block `Body`, `Top`, `Leg Front L Upper` / `Lower` (Front / Mid / Back, L / R); William's Manta `Manta Root`, `Manta Body`, `Manta Head`, `Manta Wing L 1`-`3`, `Manta Tail`-`Tail3`; one-bone weapons `Root` |
+
+The characters face +Z, so their left is +X. 3ds Max uses the names as they are (`Bip01 L Thigh`); the file exports prefix each name with the model (`PLAY_ODD_Bip01 L Thigh`) so several rigs can sit in one file. A rig the rules don't recognise gets `Root` plus `ChainNN L/R/C n` names.
+
+**BRRES export (editor).** *Export > BRRES* writes one Wii `.brres` with an MDL0 version 9 model (the Brawl-era layout BrawlBox / BrawlCrate read), TEX0 version 1 textures and one CHR0 version 4 animation per clip:
+* Bones: a `<scene>_Root` bone, then each rig with the names above; local scale / rotation (Euler XYZ degrees) / translation plus world and inverse-bind matrices.
+* Objects: one per model and material, float position / normal / UV arrays and RGBA8 colours, 16-bit indices, triangle lists with the game's clockwise fronts. One-bone objects are bound to their bone; skinned ones use bone nodes plus envelope nodes (NodeMix) and draw batches that load up to 10 matrices.
+* Materials: one TEV stage, texture x vertex colour, lighting off (the game's colours are baked); textures with soft alpha are translucent (DrawXlu, blending, no depth writes), other alpha is cut out at 0.25; back faces culled unless the editor's culling toggle is off (outline hulls always cull).
+* Textures: RGBA8, one level, repeat wrap, linear filtering.
+* Animations: rotation as one value per frame (L4), translation as keys on every frame (I12), fixed axes stored once; clips ending `_L` loop; other rigs play their matching clip (`WEAPON_WINGS_Flight_Begin` with `AELITA_Flight_Begin`).
+* Units are metres, as in the other exports.
+
+The writer was checked with an independent reader (`tools/brres_check.py`; `python tools/brres_check.py file.brres` prints what it finds) that resolves every name through the index-group trees as the console does, walks all offsets, decodes the display lists with their matrix loads and envelopes and rebuilds each vertex: on L104 (Aelita), L100.PC, L123 (William and the Manta), L2 (GameCube and PSP) and the K-On! Mugi body + hair and Azusa std packs every vertex matches the editor within 4e-7 m, normals, UVs, colours and textures exactly, bone SRT composes to the world matrix, and the CHR0 frames rebuild the editor's poses within 0.0025 (frames near the Euler +-90 degree pitch). It was not tested on a console or in BrawlBox.
 
 Rigged exports: GLB/glTF (skin + one animation per clip), FBX (LimbNodes, Skin/Cluster deformers, BindPose, one AnimationStack per clip), DAE (skin controller, all clips on one timeline split by `library_animation_clips`) and SMD (weighted reference mesh plus `<name>_<clip>.smd` per clip). OBJ is the static bind pose. Clips are baked at every frame at 30 fps; the frame rate is not stored in the files, and 30 fits the walk and run cycle lengths.
 
@@ -66,6 +100,7 @@ stream: flag byte, bits LSB-first; 1 = literal byte, 0 = match (2 bytes b0 b1)
         offset = b0 | (b1 & 0xF0) << 4   (absolute position in a 4 KiB ring, zero-filled)
         length = (b1 & 0x0F) + 3          ring write cursor starts at 0xFEE (Okumura LZSS)
 ```
+Some files are stored instead (PC `L104.PC`, `L104TIN.PC`, `L104GFX.PC`): `u32 0, u32 size`, then the raw payload. All tools read both, and the editor writes a file back in the container it came in.
 
 ### Platform ids
 `3` = PC (data is PS2-derived: VIF packets, PSMT8 swizzle, alpha 0x80 = opaque), `4` = GameCube (big endian), `6` = PSP.
@@ -115,6 +150,30 @@ STDL display lists (tag LDTS): 8 per drawn prototype, u32 before the tag = slot 
 ```
 Not solved: the STDL lists use a vertex array that is not the one above, and instance positions do not land on the world under any clean scale/axis, so scenery props are not exported yet.
 
+**MWLD on PC world levels** (`L2.PC`): the face list holds only the collision faces (11,389 on L2, material 0xFFFF, the same as on GameCube); the vertex table is the same. The drawn world is VIF packets per group, after the group table and `unk1 x 64` bytes, laid out like PC DYNO objects (8 slot headers per group, sub headers with the material). World batch rows: V4-8 flags (byte2 bit 0x20 winding, byte3 bit 0 no triangle), V4-16 absolute position, V4-16 uv (/4096), V4-8 colour (0x80 = 1.0). L2.PC gives the same 29,346 triangles and materials as L2.GCN. In the editor an edited world vertex also moves the collision vertices at the same position. On PC objects the last V4-8 row is a normal on textured characters and a vertex colour (0x80 = 1.0) on everything else (told apart by the values' length).
+
+**MWLD on PSP world levels** (`L2.PSP`): as on PC, the face list holds only the collision faces (11,837 on PSP L2, all material 0xFFFF). The drawn world is GE blocks after the group table and `unk1 x 64` bytes: each group is a chain of blocks whose second header word is the offset to the next block (`size + 16`), 0 on the group's last block (80 blocks, 12-byte vertices). L2.PSP gives 28,957 triangles: every material matches L2.GCN within a few triangles except world materials 47 and 48 (366 and 77 triangles on PC/GameCube), which the PSP build leaves out: their vertices are not in the file, and their textures (16 and 17 in `L2tin.pc`) are unused slots with offset 0xFFFFFFFF. Winding matches GameCube, and UVs match up to whole-tile offsets. In the editor an edited world vertex also moves the collision vertices at the same position.
+
+**DYNO on PC** (L100-L107.PC): the object records carry no generic faces or vertices (`nverts = nfaces = 0`); each object is stored as PS2 VIF packets. After the records, from the next 16-byte boundary, per object in record order:
+```
+8 slot headers, 16 bytes each: u32 0x6000_0000 | qwc, 0, 0, 0       (qwc 0 = empty slot)
+  a non-empty slot is followed by qwc x 16 bytes of sub-meshes:
+    sub header: u32 0x6000_0000 | qwc, u32 0, u32 ?, u32 material      then qwc x 16 bytes of VIF batches
+skinned objects: skeleton (nbones x 8: s16 x,y,z,0; u8 parents padded to 8), padded to 16
+...after the last object: u16 clip slot table, then the clips (same layout as GameCube)
+```
+A VIF batch is `UNPACK S-32 @VU 0xC000` (vertex count), unpack rows ordered by VU address, then `MSCNT`:
+
+| Row | Format | Contents |
+|---|---|---|
+| 1 | V4-8 | flags: byte0 = first bone x 4, byte2 bit 0x20 = triangle winding (set: a,b,c; clear: b,a,c), byte3 bit 0 = no triangle at this vertex (two in a row start a new strip) |
+| 2 | V4-16 | first bone-local position; w = first weight x 4096 |
+| 3 | V4-16 | second bone-local position; w = second weight x 4096 (skinned two-bone objects only) |
+| 4 | V4-16 | u, v (/4096); w = second bone x 4 |
+| 5 | V4-8 | normal (signed /127) |
+
+These are the GameCube skin vertices (two bone-local positions, two bones, two weights) in VIF form; strips repeat vertices, and the tools merge identical ones, giving the GameCube vertex counts. Checked against the GameCube versions of the same levels: every triangle, bone, weight, clip and texture matches, and bind positions agree within 5 mm.
+
 **DYNO**
 ```
 u32 nobjects, u32 nclips, u32 nslots
@@ -127,7 +186,7 @@ GCN/PSP, per object:
   if nbones:   nbones x 8 : s16 x,y,z,pad   bone offset in the parent's space (its length = bone length)
                nbones x u8 parent (0xFF = root), padded to 8 bytes
 nslots x u16 clip-slot table, aligned to 4
-nclips clips:  u8 5, u8 nbones, u16 1, u32 track_bytes, u16 frames, u16 0, char name[32] ("ODD_Walk_L.ANI")
+nclips clips:  u8 5, u8 nbones, u8 0, u8 1, u32 track_bytes, u16 frames, u16 0, char name[32] ("ODD_Walk_L.ANI")
                per bone: u16 nrot, u16 npos; npos x (u16 frame, s16 x,y,z) unit direction (4096 = 1) x bone length;
                          nrot x (u16 frame, u16 0, s16 x,y,z,w) quaternion / 32767, stored conjugated
                headers keep the first header's 8-byte phase (some clips end with 4 bytes of padding)
@@ -145,7 +204,7 @@ The shipped GameCube generic face list can contain corrupt triangles (L245 has o
 
 **PC VIF batch:** `u32 material`, `UNPACK S-32 n=1` (vertex count), `UNPACK V4-8` (byte 3 = ADC kick flag: 1 = no triangle), `V4-16` position, `V4-16` UV (4.12), `V4-8` colour (unsigned, 0x80 = 1.0) or normal (signed). Objects are separated by MSCNT (`00 00 00 17`). Strips are drawn with PS2 parity.
 
-**PSP GE block:** `u32 size, u32 0, u32 material, u32 vertex format`, then `0x1D000001`, PRIM words (`0x04tt cccc`: type 3 tris / 4 strip / 5 fan), RET `0x0B000000`, then vertices. 12-byte vertices: `u16 u,v (+0x8000, 4.12)`, `u16 RGBA4444`, `s16 x,y,z`. 16-byte vertices add `s8 normal x3 + pad` before the position.
+**PSP GE block:** `u32 size, u32 next (0, or size + 16 inside a PSP world group's chain), u32 material, u32 count`, then `0x1D000001`, PRIM words (`0x04tt cccc`: type 3 tris / 4 strip / 5 fan), RET `0x0B000000`, then vertices. 12-byte vertices: `u16 u,v (+0x8000, 4.12)`, `u16 RGBA4444`, `s16 x,y,z`. 16-byte vertices add `s8 normal x3 + pad` before the position.
 
 Normals: the files carry no usable normals, so they are computed. The game splits vertices at texture and material seams; each copy used to average only its own faces, which showed as patchy seams (Odd's torso and legs). Normals now average every face touching the same position, weighted by corner angle, and leave out faces more than 60° away from the vertex's own faces (`CREASE_DEG`), so seams shade smoothly and real creases (hems, soles, ear tips) stay sharp. Ninja models use the same rule.
 
@@ -156,6 +215,8 @@ nmat  x 8  : u16 texture index, u16 flags (0x10), u32
 nanim x 16 : u16 type, u16 index, u32, u32, u32 link
 ntex  x 16 : u32 format, u32 byte size, u32 width, u32 offset into gfx
 ```
+A texture offset of 0xFFFFFFFF marks an unused slot (PSP L2): it is skipped when decoding, matching the gfx file and saving.
+
 Format low nibble: `1` = 8-bit palettised (PC/PSP: 1024-byte RGBA palette first) or CMPR/DXT1 (GameCube); `5` = 32-bit RGBA (GameCube: tiled RGBA8). GameCube bit `0x80` means a second CMPR chain follows, whose green channel is alpha. Height and mip count are not stored: they are solved from (format, width, size), with level padding of 128 bytes on PC and 16 on PSP. Swizzles: PC = PS2 PSMT8 plus CSM1 palette order; PSP = 16-byte x 8-row blocks; GameCube = 8x8 CMPR tiles and 4x4 AR/GB tiles.
 
 ### Texture bank (`<level>gfx.pc`)
@@ -169,8 +230,24 @@ Raw pixel data addressed by the tin offsets (the offsets add up exactly to the b
 * a tail section follows (752 bytes in L1).
 Character levels carry a 112-byte file with one `Node_Standard` point. `codek_tool.py info L1.cp2` lists the groups. The point coordinates do not match the world mesh under any clean scale or axis mapping, so they are reported, not placed.
 
-### `CAM.BIN`, `data.BIN`
-`CAM.BIN` is little-endian: two header words, then s32 16.16 fixed-point values (camera keys; `formats.parse_cam` returns them as floats). The record layout is not fully known. `data.BIN`/`datab.BIN` are big-endian offset tables (u32 count, then offsets) into game data that is not geometry; not decoded further.
+### `CAM.BIN` (cameras; little-endian on every platform, identical bytes on PC and GameCube)
+48-byte records (`CAM.BIN` 272, the smaller one 27):
+```
++0  s32 x3  position (16.16, metres)          +12 u32 zone (low 16 bits; 0x10000 flags a special camera)
++16 s32     yaw (degrees, 0..359)             +20 s32 pitch (degrees, 0..359; 355 = -5)
++24 s16 x2  range pair (-4,6 / -2,5 / 0,5)     +28 u32 0
++32 s32     zoom / distance (16.16: 1.0 .. 3.25) +36 s32 flags
++40 f32     1.25 (field of view, radians)     +44 f32 speed / blend (1.0, 0.5, 0.3, 0.2)
+```
+Zones 0-11 are contiguous areas that march through one space about 210 x 48 x 290 m.
+
+### `DATA.BIN`, `DATAB.BIN` (entity tables; big-endian on every platform, identical on PC and GameCube; PSP differs only in some rotations)
+`u32 count (25)`, `count x u32 section sizes`, then the sections (84 bytes of tail). Sections hold variable-length entity records; a placed entity is a 3x3 rotation matrix (`9 x s16`, 4.12 fixed point, rows; mostly a yaw about +Y; stored with low precision, so rows can be 1-2% short of unit length), a `u16 0` pad, then `s32 x3` position (16.16 metres); the `u32` before the matrix gives its kind (8, 12, 16, 17, 22 seen). `DATA.BIN` has 198 entities in 20 sections (90 of them rotated), `DATAB.BIN` (a variant) 181 (87 rotated). Earlier versions of the tools only found the 106 / 92 entities with an identity matrix. The positions share the `CAM.BIN` space. The PSP `Data.bin` / `DataB.bin` have the same entities, kinds and positions as PC/GameCube; only some yaw angles differ (20 and 19 entities), and in `DataB.bin` two u32 fields just before entity records are -1 on PSP and 0 on PC.
+
+That space belongs to a level that is not L1, L2 or L14: it is flat and about 210 x 290 m, while those worlds are roughly cube-shaped and 70-130 m across, and no scale, axis order or offset fits the cameras or entities onto them consistently. The tools therefore show cameras and entities in their own space:
+* **3ds Max:** *Cameras and entities (CAM.BIN / DATA.BIN)* creates a Free camera per record (field of view from the record, direction from yaw/pitch with an assumed convention) under `CAM_zone_NN` dummies, and a Point helper per entity under `DATA_section_NN` (coloured by kind, rotated by the entity's matrix), all under `CodeK_CAM_DATA (own coordinate space)`. Record values are kept in user properties.
+* **Editor:** opening `CAM.BIN` or `DATA.BIN` shows camera pyramids per zone or entity diamonds per section (rotated by the entity's matrix, the long spike is its local +Z), coloured by zone or kind, and exports them like a level (saving is off for these).
+* **Extractor:** `CAM.json` / `CAM.obj` and `DATA.json` / `DATA.obj` (plus each section raw); `DATA.json` holds each entity's matrix and yaw.
 
 ### Sega Ninja character pack (`chr_MU_bodyNN.bin`, PSP, little endian)
 `'FMDX'`, u32 size, u32 file count, u32 1; entries at `0x54 + i*0x90`: `char path[0x80]` (NUL-terminated, the rest is junk), u32 offset, u32 size. Paths are the PSP originals (`PSP_GAME/USRDIR/char/hi/model/MU/body/body01/C03_MU_body01.uno`).
@@ -216,6 +293,12 @@ Options: `-f` model formats (`glb,gltf,fbx,dae,smd,obj`), `--no-models`, `--doub
 * Ninja packs: Python, JavaScript and C# read all 20 packs identically (positions, faces, UVs, bones, weights, textures). Winding is consistent (no edge used twice in one direction) with positive enclosed volume. Blender renders all 20 outfits textured, and posed GLB and FBX deform the same way. An unedited editor save is byte-identical; a vertex edit lands exactly; re-encoding a decoded texture is pixel-identical.
 * Levels with several animated rigs (Aelita and her wings) export clips by name: SMD and DAE pair `WEAPON_WINGS_Flight_Begin` with `AELITA_Flight_Begin`, and rigs with no matching clip hold their bind pose (this used to crash the SMD export).
 * Normals, hair packs and combined packs: Python, JavaScript and C# agree on all 26 Ninja packs, the body+hair combinations and the Code Lyoko levels (positions, faces, normals within 1e-7). Combined editor saves reproduce each pack byte-for-byte; an edit lands only in its own pack.
+* PSP L100/L102/L104/L106 (stored uncompressed): they carry the same generic faces, vertices, skeletons and clips as GameCube, so every object, triangle, winding, UV, clip and bind position matches the GameCube versions exactly; Python, JavaScript and C# agree; editor saves without edits are byte-identical. PSP generic vertices have no colour field, so PSP objects get white vertex colours (the GameCube shields have grey/black ones); the PSP GE render copies do not give reliable colours for them.
+* PSP L101/L103/L105/L107 (boss versions): L103, L105 and L107 match the GameCube versions exactly. L101's PLAY_ODD_BOSS is a slightly different export from the PC one (1,170 vs 1,150 vertices, positions within 2.5 of about 6,600 units); every triangle, skeleton and clip lines up. Python, JavaScript and C# agree; editor saves without edits are byte-identical.
+* PSP L2 (stored uncompressed): world 28,957 triangles (see MWLD on PSP world levels), collision mesh 11,837 faces, PLATFORM_TEST and ENV_DESERT 10 and 264 triangles, 48 of 50 textures (the other two are unused slots); Python, JavaScript and C# agree; editor saves without edits are byte-identical and a moved world vertex reads back. PSP `CAM.BIN` is byte-identical to PC; PSP `Data.bin` / `DataB.bin` differ from PC only in 20 and 19 entity rotations (plus two u32 fields in `DataB.bin`, -1 instead of 0).
+* PC L2 (stored uncompressed): world 29,346 triangles with the same materials as L2.GCN; PLATFORM_TEST and ENV_DESERT match GameCube (10 and 264 triangles, vertex colours within 1); collision mesh 11,389 faces; Python, JavaScript and C# agree; editor saves without edits are byte-identical. `CAM.BIN`, `DATA.BIN`, `DATAB.BIN` from the PC folder are byte-identical to the GameCube ones.
+* PC levels L101/L103/L105/L107 (boss outfits) load with the same code: against the GameCube L103/L105/L107, triangles, winding, clips (50/55/65) and bind positions (within 1 unit) match; the only difference is the game data itself: PC L105 ships the standard energy ball from L104 (160 triangles) where GameCube L105 has its own 96-triangle one. Python, JavaScript and C# agree; saves without edits are byte-identical.
+* PC levels (L100/L102/L104/L106): triangle counts, winding, clips (54/50/55/65), bones and textures match the GameCube versions; Python, JavaScript and C# build identical meshes; editor saves without edits are byte-identical (L104 stays stored), and an edited skinned vertex moves by the requested amount after save and reload.
 * World groups: with the vertex bases applied, the generic drawn faces and the display lists are the same triangle set on L1, L2 and L14 (9,435, 29,346 and 29,887 triangles; differences of 5-9 faces). Python, JavaScript and C# build identical world meshes; editor saves stay byte-identical.
 * Level materials through the anim table: Python, JavaScript (editor) and C# resolve the same texture for every material id on L1, L2, L14, L100 and L104; L2 renders as sand and L14 as ice. Back-face culling: editor exports write `doubleSided: false` with the toggle on and `true` with it off; C# level positions match Python within 1.3e-6.
 * The MaxScript was not run inside 3ds Max (none available here). Its embedded C# helper was compiled under C# 5 rules and matches Python (bind positions identical; Max-style linear-blend skinning from its bind and clip matrices is within 0.11 mm of the game formula).

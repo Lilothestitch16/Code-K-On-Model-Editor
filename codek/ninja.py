@@ -27,6 +27,11 @@ UVR texture: 'GBIX' (8), 'UVRT' u32 size, u8 palette format (1 = BGR565), u8 dat
 """
 import math
 import re
+
+# K-On! (Ninja) meshes carry no normals (the game draws them unlit), so they are computed. Spiky hair
+# needs a wider crease than the Lyoko models; 135 degrees still keeps the inward copies of two-sided
+# hair cards (about 180 degrees away) apart.
+NINJA_CREASE_DEG = 135.0
 import struct
 
 from .formats import Mesh, Scene
@@ -435,7 +440,7 @@ def load_fmdx(path, decode_textures=True, merge=True):
         merge_parts(sc)
     split_expressions(sc)
     for m in sc.meshes:
-        m.compute_missing_normals()
+        m.CREASE_DEG = NINJA_CREASE_DEG; m.compute_missing_normals()
     return sc
 
 
