@@ -167,7 +167,7 @@ def extract_textures(path, out, done):
     _textures(sc, folder, log)
     _json(os.path.join(folder, 'textures.json'), dict(
         materials=sc.materials, anims=sc.tin['anims'],
-        textures=[dict(t['header'], name=t['name'], width=t['width'], height=t['height'], mips=t['layout']['mips'])
+        textures=[dict(t['header'], name=t['name'], width=t['width'], height=t['height'], mips=t['layout']['mips'] if t.get('layout') else 0, unused=bool(t.get('unused')))
                   for t in sc.textures]), log)
     return log
 

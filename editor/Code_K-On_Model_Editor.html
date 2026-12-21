@@ -606,6 +606,17 @@ const boneNames = (() => {
       }
       return N.includes(null) ? null : N;
     }
+    if (up.includes('DESERT_HORS') && n === 36) return desertHorse(P, w);   // Desert boss horse (L150)
+    if (up.includes('DESERT_BRAS') && n === 18) {                          // Desert boss arm (L150)
+      const N = ['Body', ...new Array(17).fill(null)], k = kids(P, 0), arm = k.filter(c => kids(P, c).length > 1);
+      if (arm.length !== 1) return null;
+      N[arm[0]] = 'Arm';
+      const d2 = c => [0, 1, 2].reduce((a, i) => a + (w[c][i] - w[arm[0]][i]) ** 2, 0);
+      kids(P, arm[0]).sort((a, b) => d2(a) - d2(b)).forEach((c, i) => { N[c] = `Arm Plate ${i + 1}`; });
+      k.filter(x => x !== arm[0]).forEach((c, i) => { N[c] = `Spike ${i + 1}`; for (const y of kids(P, c)) N[y] = `Spike ${i + 1} Tip`; });
+      return N.includes(null) ? null : N;
+    }
+    if (up.includes('DESERT_CROS') && n === 5) return ['Cross Root', 'Cross Arm 1', 'Cross Arm 2', 'Cross Arm 3', 'Cross Arm 4'];
     if (up.endsWith('_MAN') && n === 13) {
       const N = ['Manta Root', ...new Array(12).fill(null)];
       for (const c of kids(P, 0)) {
@@ -617,6 +628,26 @@ const boneNames = (() => {
       return N.includes(null) ? null : N;
     }
     return null;
+  }
+  function desertHorse(P, w) {
+    const N = new Array(P.length).fill(null); N[0] = 'Body';
+    for (const c of kids(P, 0)) {
+      const ch = chain(P, c), d = [0, 1, 2].map(i => w[c][i] - w[0][i]);
+      if (ch.length === 5 && Math.abs(d[0]) > 500) {
+        const where = `${d[2] > 0 ? 'Front' : 'Back'} ${side(d[0], 1)}`;
+        ch.forEach((x, i) => { N[x] = `Leg ${where} ${['Upper', 'Lower', 'Ankle', 'Spike', 'Spike Tip'][i]}`; });
+      } else if (w[c][1] > w[0][1]) {
+        let x = c, j = 0;
+        while (kids(P, x).length === 1) { N[x] = 'Neck' + (j ? j : ''); j++; x = kids(P, x)[0]; }
+        N[x] = 'Neck' + (j ? j : '');
+        for (const y of kids(P, x)) {
+          if (!kids(P, y).length) { N[y] = `Horn ${side(w[y][0] - w[x][0], 1)}`; continue; }
+          const h = chain(P, y); h.forEach((z, i) => { if (i < 3) N[z] = ['Head', 'Head1', 'Face'][i]; });
+          for (const z of kids(P, h[h.length - 1])) { const dx = w[z][0] - w[h[h.length - 1]][0]; N[z] = Math.abs(dx) < 300 ? 'Jaw' : `Face ${side(dx, 1)}`; }
+        }
+      } else chain(P, c).forEach((x, j) => { N[x] = 'Tail' + (j ? j : ''); });
+    }
+    return N.includes(null) ? null : N;
   }
   function generic(P, w) {
     const n = P.length, N = new Array(n).fill(null), nroots = P.filter(p => p < 0).length;
@@ -968,7 +999,8 @@ function pcObjectMesh(R, ob, m) {
       wind.push(fl >= 0 ? d[fl + i * 4 + 2] & 0x20 : 0);
       const P1 = s4(p1 + i * 8), P2 = p2 >= 0 ? s4(p2 + i * 8) : null, U = uv >= 0 ? s4(uv + i * 8) : null;
       kick.push(fl >= 0 ? d[fl + i * 4 + 3] & 1 : 0);
-      const key = P1.join(',') + '|' + (P2 ? P2.join(',') : '') + '|' + (U ? U.join(',') : '');
+      // the bone (flags byte 0) belongs in the key: mirrored left / right vertices share local position and uv
+      const key = (fl >= 0 ? d[fl + i * 4] : 0) + '|' + P1.join(',') + '|' + (P2 ? P2.join(',') : '') + '|' + (U ? U.join(',') : '');
       const rec = { enc: 'vifpc', p1: p1 + i * 8, p2: p2 >= 0 ? p2 + i * 8 : -1, uv: uv >= 0 ? uv + i * 8 : -1, nrm: nr >= 0 && !isCol ? nr + i * 4 : -1, col: isCol ? nr + i * 4 : -1, vi: -1 };
       if (seen.has(key)) { const k = seen.get(key); m.recs[k].push(Object.assign(rec, { vi: m.recs[k][0].vi })); idx.push(k); continue; }
       const nn = nr >= 0 && !isCol ? [sb(d[nr + i * 4]) / 127, sb(d[nr + i * 4 + 1]) / 127, sb(d[nr + i * 4 + 2]) / 127] : null;
@@ -2693,8 +2725,13 @@ function chr0Clips(scene, M) {
         tracks.push({ name: safe(nm), R, T });
       });
     }
-    return { name: safe(clip.name), frames: nf, loop: /_L$/.test(clip.name), tracks };
-  });
+    const base = clip.name.replace(/\.A?N?I?$/i, '');   // drop what is left of '.ANI' after the game's 31-character cut
+    return { name: safe(base), frames: nf, loop: /_L$/.test(base), tracks };
+  }).map(((used) => a => {
+    // the game cuts clip names to 31 characters, so some repeat (..._BuriedCharg for _B and _E): number the repeats
+    let n = a.name, k = 1; while (used.has(n)) n = a.name + '_' + (++k);
+    used.add(n); a.name = n; return a;
+  })(new Set()));
 }
 function writeChr0(out, at0, anim) {
   const at = out.n;

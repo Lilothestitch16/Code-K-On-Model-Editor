@@ -27,6 +27,7 @@ def dic(r, at):
     for i in range(n + 1):
         e = at + 8 + 16 * i
         E.append(dict(id=r.u16(e), left=r.u16(e + 4), right=r.u16(e + 6), name=r.name(at, e + 8) if i else '', data=at + r.s32(e + 12) if i else None))
+    names_ = [e['name'] for e in E[1:]]; assert len(set(names_)) == len(names_), 'duplicate names in a dictionary'
     # every entry must be found by the NW4R lookup (walk while the bit index decreases)
     for e in E[1:]:
         nm = e['name'].encode('ascii')

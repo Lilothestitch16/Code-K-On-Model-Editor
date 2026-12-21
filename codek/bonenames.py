@@ -170,6 +170,25 @@ def _table(name, parents, world):
             names[c] = 'Leg %s %s Upper' % (row, s)
             names[k[0]] = 'Leg %s %s Lower' % (row, s)
         return names if None not in names else None
+    if 'DESERT_HORS' in up and n == 36:          # Desert boss horse (L150): body, 4 legs, neck / head, tail
+        return _desert_horse(parents, world)
+    if 'DESERT_BRAS' in up and n == 18:          # Desert boss arm (L150): body, arm with 4 plates, 6 spikes
+        names = ['Body'] + [None] * 17
+        k = _children(parents, 0)
+        arm = [c for c in k if _children(parents, c) and len(_children(parents, c)) > 1]
+        if len(arm) != 1:
+            return None
+        names[arm[0]] = 'Arm'
+        plates = sorted(_children(parents, arm[0]), key=lambda c: sum((world[c][i] - world[arm[0]][i]) ** 2 for i in range(3)))   # nearest first
+        for i, c in enumerate(plates):
+            names[c] = 'Arm Plate %d' % (i + 1)
+        for i, c in enumerate(x for x in k if x != arm[0]):
+            names[c] = 'Spike %d' % (i + 1)
+            for y in _children(parents, c):
+                names[y] = 'Spike %d Tip' % (i + 1)
+        return names if None not in names else None
+    if 'DESERT_CROS' in up and n == 5:           # Desert boss cross (L150): four arms on one pivot
+        return ['Cross Root'] + ['Cross Arm %d' % i for i in range(1, 5)]
     if up.endswith('_MAN') and n == 13:          # William's Manta
         names = ['Manta Root'] + [None] * 12
         for c in _children(parents, 0):
@@ -188,6 +207,37 @@ def _table(name, parents, world):
                     names[y] = 'Manta Tail' + ('' if j == 0 else str(j))
         return names if None not in names else None
     return None
+
+
+def _desert_horse(parents, world):
+    names = [None] * len(parents)
+    names[0] = 'Body'
+    for c in _children(parents, 0):
+        ch = _chain(parents, c)
+        d = [world[c][i] - world[0][i] for i in range(3)]
+        if len(ch) == 5 and abs(d[0]) > 500:                     # legs: front = +Z, left = +X
+            where = '%s %s' % ('Front' if d[2] > 0 else 'Back', _side(d[0], 1.0))
+            for x, part in zip(ch, ('Upper', 'Lower', 'Ankle', 'Spike', 'Spike Tip')):
+                names[x] = 'Leg %s %s' % (where, part)
+        elif world[c][1] > world[0][1]:                          # neck up to the head
+            x, j = c, 0
+            while len(_children(parents, x)) == 1:
+                names[x] = 'Neck' + ('' if j == 0 else str(j)); j += 1; x = _children(parents, x)[0]
+            names[x] = 'Neck' + ('' if j == 0 else str(j))
+            for y in _children(parents, x):
+                if not _children(parents, y):
+                    names[y] = 'Horn %s' % _side(world[y][0] - world[x][0], 1.0)
+                else:
+                    h = _chain(parents, y)
+                    for z, part in zip(h, ('Head', 'Head1', 'Face')):
+                        names[z] = part
+                    for z in _children(parents, h[-1]):
+                        dz = [world[z][i] - world[h[-1]][i] for i in range(3)]
+                        names[z] = 'Jaw' if abs(dz[0]) < 300 else 'Face %s' % _side(dz[0], 1.0)
+        else:                                                    # tail, going back
+            for j, x in enumerate(_chain(parents, c)):
+                names[x] = 'Tail' + ('' if j == 0 else str(j))
+    return names if None not in names else None
 
 
 def _generic(parents, world):

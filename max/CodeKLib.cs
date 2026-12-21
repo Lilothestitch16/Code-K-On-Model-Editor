@@ -168,6 +168,22 @@ namespace CodeK
                 }
                 return Full(N) ? N : null;
             }
+            if (up.Contains("DESERT_HORS") && n == 36) return DesertHorse(P, w);   // Desert boss horse (L150)
+            if (up.Contains("DESERT_BRAS") && n == 18)                            // Desert boss arm (L150)
+            {
+                string[] N = new string[n]; N[0] = "Body";
+                List<int> k = Kids(P, 0), arm = new List<int>(); foreach (int c in k) if (Kids(P, c).Count > 1) arm.Add(c);
+                if (arm.Count != 1) return null;
+                int a0 = arm[0]; N[a0] = "Arm";
+                List<int> plates = Kids(P, a0);
+                Func<int, double> d2 = c => { double t = 0; for (int i = 0; i < 3; i++) t += (w[c][i] - w[a0][i]) * (w[c][i] - w[a0][i]); return t; };
+                plates.Sort((x, y) => d2(x).CompareTo(d2(y)));
+                for (int i = 0; i < plates.Count; i++) N[plates[i]] = "Arm Plate " + (i + 1);
+                int si = 0;
+                foreach (int c in k) { if (c == a0) continue; si++; N[c] = "Spike " + si; foreach (int y in Kids(P, c)) N[y] = "Spike " + si + " Tip"; }
+                return Full(N) ? N : null;
+            }
+            if (up.Contains("DESERT_CROS") && n == 5) return new string[] { "Cross Root", "Cross Arm 1", "Cross Arm 2", "Cross Arm 3", "Cross Arm 4" };
             if (up.EndsWith("_MAN") && n == 13)
             {
                 string[] N = new string[n]; N[0] = "Manta Root";
@@ -188,6 +204,35 @@ namespace CodeK
                 return Full(N) ? N : null;
             }
             return null;
+        }
+        static string[] DesertHorse(int[] P, double[][] w)
+        {
+            string[] N = new string[P.Length]; N[0] = "Body";
+            string[] legParts = { "Upper", "Lower", "Ankle", "Spike", "Spike Tip" }, headParts = { "Head", "Head1", "Face" };
+            foreach (int c in Kids(P, 0))
+            {
+                List<int> ch = Chain(P, c); double dx = w[c][0] - w[0][0], dz = w[c][2] - w[0][2];
+                if (ch.Count == 5 && Math.Abs(dx) > 500)
+                {
+                    string where = (dz > 0 ? "Front" : "Back") + " " + Side(dx, 1);
+                    for (int i = 0; i < 5; i++) N[ch[i]] = "Leg " + where + " " + legParts[i];
+                }
+                else if (w[c][1] > w[0][1])
+                {
+                    int x = c, j = 0;
+                    while (Kids(P, x).Count == 1) { N[x] = "Neck" + Num(j); j++; x = Kids(P, x)[0]; }
+                    N[x] = "Neck" + Num(j);
+                    foreach (int y in Kids(P, x))
+                    {
+                        if (Kids(P, y).Count == 0) { N[y] = "Horn " + Side(w[y][0] - w[x][0], 1); continue; }
+                        List<int> h = Chain(P, y); for (int i = 0; i < h.Count && i < 3; i++) N[h[i]] = headParts[i];
+                        int last = h[h.Count - 1];
+                        foreach (int z in Kids(P, last)) { double ddx = w[z][0] - w[last][0]; N[z] = Math.Abs(ddx) < 300 ? "Jaw" : "Face " + Side(ddx, 1); }
+                    }
+                }
+                else { List<int> t = Chain(P, c); for (int j = 0; j < t.Count; j++) N[t[j]] = "Tail" + Num(j); }
+            }
+            return Full(N) ? N : null;
         }
         static string[] Generic(int[] P, double[][] w)
         {
@@ -1940,7 +1985,8 @@ namespace CodeK
                         int[] P2 = p2 >= 0 ? new int[] { LES16(p2 + i * 8), LES16(p2 + i * 8 + 2), LES16(p2 + i * 8 + 4), LES16(p2 + i * 8 + 6) } : null;
                         int[] U = uv >= 0 ? new int[] { LES16(uv + i * 8), LES16(uv + i * 8 + 2), LES16(uv + i * 8 + 4), LES16(uv + i * 8 + 6) } : null;
                         kick[i] = fl >= 0 && (d[fl + i * 4 + 3] & 1) != 0;
-                        string key = string.Join(",", P1) + "|" + (P2 != null ? string.Join(",", P2) : "") + "|" + (U != null ? string.Join(",", U) : "");
+                        // the bone (flags byte 0) belongs in the key: mirrored left / right vertices share local position and uv
+                        string key = (fl >= 0 ? d[fl + i * 4] : 0) + "|" + string.Join(",", P1) + "|" + (P2 != null ? string.Join(",", P2) : "") + "|" + (U != null ? string.Join(",", U) : "");
                         int k;
                         if (seen.TryGetValue(key, out k)) { idx.Add(k); continue; }
                         double[] nn = nr >= 0 && !isCol ? new double[] { (sbyte)d[nr + i * 4] / 127.0, (sbyte)d[nr + i * 4 + 1] / 127.0, (sbyte)d[nr + i * 4 + 2] / 127.0 } : null;

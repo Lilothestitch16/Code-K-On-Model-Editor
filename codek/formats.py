@@ -474,7 +474,8 @@ def _pc_object_mesh(data, rc, obj, mesh):
                 is_col = not (0.85 < sum(ln) / len(ln) < 1.15)
             for i in range(n):
                 # strips repeat vertices: identical (positions, uv, bones, weights) become one vertex
-                key = (P1[i], P2[i] if P2 else None, UV[i] if UV else None)
+                # the bone (flags byte 0) belongs in the key: mirrored left / right vertices share local position and uv
+                key = (flags[i][0], P1[i], P2[i] if P2 else None, UV[i] if UV else None)
                 if key in seen:
                     idx.append(seen[key]); continue
                 seen[key] = len(mesh.positions); idx.append(seen[key])
@@ -1419,6 +1420,11 @@ def load_scene(level_path=None, tin_path=None, gfx_path=None, cp2_path=None, dec
             gdata, ge, _ = load(gfx_path)
             sc.gfx = gdata
             for t in tin['textures']:
+                if t['offset'] == 0xFFFFFFFF or t['offset'] >= len(gdata):
+                    # unused slot (offset 0xFFFFFFFF): an empty, transparent image of the listed size
+                    w, h = t.get('width') or 1, t.get('height') or 1
+                    sc.textures.append(dict(name='tex%02d' % t['index'], rgba=bytes(w * h * 4), width=w, height=h, layout=None, header=t, unused=True))
+                    continue
                 img, w, h, L = decode_texture(tin['platform'], t, gdata)
                 sc.textures.append(dict(name='tex%02d' % t['index'], rgba=img, width=w, height=h, layout=L, header=t))
     if cp2_path:

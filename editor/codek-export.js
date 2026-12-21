@@ -899,8 +899,13 @@ function chr0Clips(scene, M) {
         tracks.push({ name: safe(nm), R, T });
       });
     }
-    return { name: safe(clip.name), frames: nf, loop: /_L$/.test(clip.name), tracks };
-  });
+    const base = clip.name.replace(/\.A?N?I?$/i, '');   // drop what is left of '.ANI' after the game's 31-character cut
+    return { name: safe(base), frames: nf, loop: /_L$/.test(base), tracks };
+  }).map(((used) => a => {
+    // the game cuts clip names to 31 characters, so some repeat (..._BuriedCharg for _B and _E): number the repeats
+    let n = a.name, k = 1; while (used.has(n)) n = a.name + '_' + (++k);
+    used.add(n); a.name = n; return a;
+  })(new Set()));
 }
 function writeChr0(out, at0, anim) {
   const at = out.n;

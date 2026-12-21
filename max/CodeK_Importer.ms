@@ -198,6 +198,22 @@ namespace CodeK
                 }
                 return Full(N) ? N : null;
             }
+            if (up.Contains(\"DESERT_HORS\") && n == 36) return DesertHorse(P, w);   // Desert boss horse (L150)
+            if (up.Contains(\"DESERT_BRAS\") && n == 18)                            // Desert boss arm (L150)
+            {
+                string[] N = new string[n]; N[0] = \"Body\";
+                List<int> k = Kids(P, 0), arm = new List<int>(); foreach (int c in k) if (Kids(P, c).Count > 1) arm.Add(c);
+                if (arm.Count != 1) return null;
+                int a0 = arm[0]; N[a0] = \"Arm\";
+                List<int> plates = Kids(P, a0);
+                Func<int, double> d2 = c => { double t = 0; for (int i = 0; i < 3; i++) t += (w[c][i] - w[a0][i]) * (w[c][i] - w[a0][i]); return t; };
+                plates.Sort((x, y) => d2(x).CompareTo(d2(y)));
+                for (int i = 0; i < plates.Count; i++) N[plates[i]] = \"Arm Plate \" + (i + 1);
+                int si = 0;
+                foreach (int c in k) { if (c == a0) continue; si++; N[c] = \"Spike \" + si; foreach (int y in Kids(P, c)) N[y] = \"Spike \" + si + \" Tip\"; }
+                return Full(N) ? N : null;
+            }
+            if (up.Contains(\"DESERT_CROS\") && n == 5) return new string[] { \"Cross Root\", \"Cross Arm 1\", \"Cross Arm 2\", \"Cross Arm 3\", \"Cross Arm 4\" };
             if (up.EndsWith(\"_MAN\") && n == 13)
             {
                 string[] N = new string[n]; N[0] = \"Manta Root\";
@@ -218,6 +234,35 @@ namespace CodeK
                 return Full(N) ? N : null;
             }
             return null;
+        }
+        static string[] DesertHorse(int[] P, double[][] w)
+        {
+            string[] N = new string[P.Length]; N[0] = \"Body\";
+            string[] legParts = { \"Upper\", \"Lower\", \"Ankle\", \"Spike\", \"Spike Tip\" }, headParts = { \"Head\", \"Head1\", \"Face\" };
+            foreach (int c in Kids(P, 0))
+            {
+                List<int> ch = Chain(P, c); double dx = w[c][0] - w[0][0], dz = w[c][2] - w[0][2];
+                if (ch.Count == 5 && Math.Abs(dx) > 500)
+                {
+                    string where = (dz > 0 ? \"Front\" : \"Back\") + \" \" + Side(dx, 1);
+                    for (int i = 0; i < 5; i++) N[ch[i]] = \"Leg \" + where + \" \" + legParts[i];
+                }
+                else if (w[c][1] > w[0][1])
+                {
+                    int x = c, j = 0;
+                    while (Kids(P, x).Count == 1) { N[x] = \"Neck\" + Num(j); j++; x = Kids(P, x)[0]; }
+                    N[x] = \"Neck\" + Num(j);
+                    foreach (int y in Kids(P, x))
+                    {
+                        if (Kids(P, y).Count == 0) { N[y] = \"Horn \" + Side(w[y][0] - w[x][0], 1); continue; }
+                        List<int> h = Chain(P, y); for (int i = 0; i < h.Count && i < 3; i++) N[h[i]] = headParts[i];
+                        int last = h[h.Count - 1];
+                        foreach (int z in Kids(P, last)) { double ddx = w[z][0] - w[last][0]; N[z] = Math.Abs(ddx) < 300 ? \"Jaw\" : \"Face \" + Side(ddx, 1); }
+                    }
+                }
+                else { List<int> t = Chain(P, c); for (int j = 0; j < t.Count; j++) N[t[j]] = \"Tail\" + Num(j); }
+            }
+            return Full(N) ? N : null;
         }
         static string[] Generic(int[] P, double[][] w)
         {
@@ -1970,7 +2015,8 @@ namespace CodeK
                         int[] P2 = p2 >= 0 ? new int[] { LES16(p2 + i * 8), LES16(p2 + i * 8 + 2), LES16(p2 + i * 8 + 4), LES16(p2 + i * 8 + 6) } : null;
                         int[] U = uv >= 0 ? new int[] { LES16(uv + i * 8), LES16(uv + i * 8 + 2), LES16(uv + i * 8 + 4), LES16(uv + i * 8 + 6) } : null;
                         kick[i] = fl >= 0 && (d[fl + i * 4 + 3] & 1) != 0;
-                        string key = string.Join(\",\", P1) + \"|\" + (P2 != null ? string.Join(\",\", P2) : \"\") + \"|\" + (U != null ? string.Join(\",\", U) : \"\");
+                        // the bone (flags byte 0) belongs in the key: mirrored left / right vertices share local position and uv
+                        string key = (fl >= 0 ? d[fl + i * 4] : 0) + \"|\" + string.Join(\",\", P1) + \"|\" + (P2 != null ? string.Join(\",\", P2) : \"\") + \"|\" + (U != null ? string.Join(\",\", U) : \"\");
                         int k;
                         if (seen.TryGetValue(key, out k)) { idx.Add(k); continue; }
                         double[] nn = nr >= 0 && !isCol ? new double[] { (sbyte)d[nr + i * 4] / 127.0, (sbyte)d[nr + i * 4 + 1] / 127.0, (sbyte)d[nr + i * 4 + 2] / 127.0 } : null;
@@ -2349,7 +2395,7 @@ global CodeK_LevelNames = #(
     #(1, "Test sector (monster spawners)"), #(2, "Desert sector"), #(14, "Ice sector"),
     #(100, "Odd"), #(101, "Odd (boss)"), #(102, "Ulrich"), #(103, "Ulrich (boss)"),
     #(104, "Aelita"), #(105, "Aelita (boss)"), #(106, "Yumi"), #(107, "Yumi (boss)"),
-    #(110, "Block monster"), #(123, "William"), #(230, "HUD images"), #(245, "Gallery"))
+    #(110, "Block monster"), #(123, "William"), #(150, "Desert sector boss"), #(230, "HUD images"), #(245, "Gallery"))
 
 fn CodeK_LevelNumber p = (
     -- "L104.GCN" -> 104; undefined for anything that is not a level (tin/gfx banks, CAM.BIN, packs)
@@ -2492,9 +2538,18 @@ fn CodeK_BuildBones md parentNode unitScale wireBones:false = (
         bn.width = sz * 0.35; bn.height = sz * 0.35
         bn.boneEnable = false
         bn.transform = tm
-        -- yellow bones: real Bone objects (Skin binds to them directly), thinner and yellow; else purple
-        if wireBones do (bn.width = sz * 0.2; bn.height = sz * 0.2)
-        bn.wirecolor = if wireBones then (color 255 220 0) else (color 122 82 209)
+        if wireBones then (
+            -- yellow bones, the usual look of imported game skeletons: a tiny Bone object at each joint, and
+            -- 3ds Max's link display drawing the yellow wire shape from each joint to its children. Skin binds
+            -- to these Bone objects directly. Bones with no children stay a little larger so they still show.
+            local leaf = true
+            for c = 1 to nb where parentIdx[c] == b - 1 do (leaf = false; exit)
+            local tiny = if leaf then sz * 0.3 else sz * 0.05
+            bn.length = tiny; bn.width = tiny * 0.5; bn.height = tiny * 0.5
+            bn.sidefins = false; bn.frontfin = false; bn.backfin = false
+            bn.wirecolor = color 255 255 0
+            bn.showLinks = true
+        ) else bn.wirecolor = color 122 82 209
         append bones bn
     )
     for b = 1 to nb do bones[b].parent = (if parentIdx[b] >= 0 then bones[parentIdx[b] + 1] else parentNode)
@@ -2986,7 +3041,7 @@ rollout CodeK_ImporterRollout "Code K-On! Importer" width:330 (
         checkbox chkCol "Vertex colours" checked:true
         checkbox chkNrm "Explicit game normals" checked:false tooltip:"Locks the game's normals with Edit_Normals. Off (recommended for animated characters): seams are welded and 3ds Max smooths the mesh, which follows Skin deformation" across:2
         checkbox chkSkin "Bones + Skin" checked:true across:2
-        checkbox chkWireBones "Yellow bones" checked:true tooltip:"Standard 3ds Max Bone objects in yellow (thinner); off = the same bones in purple. Skin binds to the bones directly."
+        checkbox chkWireBones "Yellow wire bones" checked:true tooltip:"Small yellow Bone objects with 3ds Max link display on, so the skeleton draws as yellow wire shapes from joint to joint; off = standard purple Bone objects. Skin binds to the bones directly either way."
         checkbox chkCull "Backface culling" checked:true tooltip:"Draw only front faces, as the games do (materials single-sided, viewport culling on)"
         checkbox chkSharedMat "One Multi/Sub material for the whole level" checked:false tooltip:"Off: each object gets its own material (the game material itself, or a Multi/Sub of only the materials it uses). On: every object shares one Multi/Sub holding all the level's materials."
         dropdownlist ddSplit "Split objects" items:#("Off (one object per mesh)", "By material", "By triangle set (game draw batches)") selection:2 tooltip:"Break each mesh into one object per material, or per triangle set (world group, display list, mesh set)"

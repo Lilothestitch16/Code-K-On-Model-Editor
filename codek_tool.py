@@ -154,7 +154,7 @@ def cmd_textures(a):
         open(p, 'wb').write(X.png_bytes(t['rgba'], t['width'], t['height']))
         print(p, '%dx%d' % (t['width'], t['height']))
     json.dump(dict(materials=sc.materials, anims=sc.tin['anims'],
-                   textures=[dict(t['header'], height=t['height'], mips=t['layout']['mips']) for t in sc.textures]),
+                   textures=[dict(t['header'], height=t['height'], mips=t['layout']['mips'] if t.get('layout') else 0) for t in sc.textures]),
               open(os.path.join(a.out, 'textures.json'), 'w'), indent=1)
 
 
