@@ -1,0 +1,9 @@
+{
+  "name": "code-k-on-model-editor",
+  "productName": "Code K-On Model Editor",
+  "version": "1.0.0",
+  "description": "Code K-On! Model Editor",
+  "main": "main.js",
+  "author": "Code K-On!",
+  "license": "MIT"
+}

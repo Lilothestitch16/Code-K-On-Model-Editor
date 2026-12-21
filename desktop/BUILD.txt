@@ -1,0 +1,8 @@
+Rebuilding the Windows exe (after changing the editor)
+
+  cd desktop
+  npm install three@0.147.0 electron@33 @electron/packager @fontsource/chakra-petch @fontsource/ibm-plex-sans @fontsource/ibm-plex-mono
+  python make_app.py                      (writes index.html: the editor with three.js and fonts inlined)
+  npx @electron/packager . "Code K-On Model Editor" --platform=win32 --arch=x64 --out=dist --overwrite --asar --icon=icon.ico --ignore=node_modules --ignore=dist
+
+The packaged app is dist/Code K-On Model Editor-win32-x64/Code K-On Model Editor.exe.
