@@ -3075,7 +3075,8 @@ rollout CodeK_ImporterRollout "Code K-On! Importer" width:330 (
         checkbox chkPackOnly "Import only the selected parts" checked:false tooltip:"Import just the models picked in this list (body, hands, face/head, hair, instrument); picked parts from one character still share one rig. Double-click a part to import only that one."
         button btnImportPacks "Import K-On! packs" width:300 height:26
     )
-    group "Animation clips (after import)" (
+    group "Animation clips" (
+        checkbox chkAnimAll "Import animations: key every clip on import" checked:false tooltip:"Code Lyoko levels: after the import, every clip of the level's rigs is keyed on the timeline back to back at 30 fps, with a note key naming each clip. Off: pick clips below and press Key selected."
         multiListBox lbClips "" height:12
         button btnAll "Select all" width:96 across:3
         button btnNone "Select none" width:96
@@ -3181,6 +3182,11 @@ rollout CodeK_ImporterRollout "Code K-On! Importer" width:330 (
                 local md0 = CodeK_LastScene.Meshes[CodeK_LastBones[1][1] + 1]
                 lbClips.items = for i = 1 to md0.ClipNames.count collect (md0.ClipNames[i] + "  (" + (md0.ClipFrames[i] as string) + " f)")
                 lblClips.text = (md0.ClipNames.count as string) + " clips. Keys go on the timeline back to back at 30 fps."
+                if chkAnimAll.checked and md0.ClipNames.count > 0 do (
+                    lbClips.selection = #{1..md0.ClipNames.count}
+                    local n = CodeK_KeyClips CodeK_LastScene (for i = 1 to md0.ClipNames.count collect i)
+                    lblClips.text = "Keyed all " + (md0.ClipNames.count as string) + " clips, " + (n as string) + " frames (note track \"Code K-On! clips\" names them)."
+                )
             ) else (lbClips.items = #(); lblClips.text = if CodeK_LastScene != undefined and CodeK_LastScene.Platform == 6 and (toLower (getFilenameType edLevel.text)) == ".bin" then "K-On! packs carry no animation clips." else "This level has no skeleton.")
         )
     )
