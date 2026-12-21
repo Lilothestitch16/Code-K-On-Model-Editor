@@ -2572,17 +2572,23 @@ const xform = (M, p) => [M[0] * p[0] + M[1] * p[1] + M[2] * p[2] + M[3], M[4] * 
 const xrot = (M, n) => { const v = [M[0] * n[0] + M[1] * n[1] + M[2] * n[2], M[4] * n[0] + M[5] * n[1] + M[6] * n[2], M[8] * n[0] + M[9] * n[1] + M[10] * n[2]], l = Math.hypot(...v) || 1; return v.map(c => c / l); };
 const I4 = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
 
-function brresModel(scene) {
-  const SK = G.CodeK.SK, { meshes, mats } = build(scene);
+// model: a mesh name -> an MDL0 of just that model (own bones, materials, draw lists); none -> every model in one
+function brresModel(scene, model) {
+  const SK = G.CodeK.SK, built = build(scene);
+  const meshes = model === undefined ? built.meshes : built.meshes.filter(x => x.name === model);
+  const usedMats = new Set(); meshes.forEach(x => x.groups.forEach(g => usedMats.add(g.name)));
+  const mats = built.mats.filter(m => usedMats.has(m.name));
   const safe = s => String(s).replace(/[^\x20-\x7E]/g, '_');
+  // one model per MDL0: bone names without the model prefix the shared-file exports use (Bip01 Pelvis)
+  const bname = nm => model === undefined ? nm : unprefixBone(built.meshes, nm);
   // ---- bones: 0 = root, then each rig (shared rigs once)
-  const bones = [{ name: safe(scene.name) + '_Root', parent: -1, t: [0, 0, 0], r: [0, 0, 0], world: I4, inv: I4 }];
+  const bones = [{ name: model === undefined ? safe(scene.name) + '_Root' : safe(model), parent: -1, t: [0, 0, 0], r: [0, 0, 0], world: I4, inv: I4 }];
   const rigBase = new Map();
   for (const x of meshes) if (x.skin && !rigBase.has(x.skin.rig)) {
     const sk = x.skin, base = bones.length; rigBase.set(sk.rig, base);
     sk.names.forEach((nm, b) => {
       const L = localMat(sk.bind_t[b], sk.bind_q[b]), e = smdEuler(L).map(a => a * 180 / Math.PI);
-      bones.push({ name: safe(nm), parent: sk.parents[b] < 0 ? 0 : base + sk.parents[b], t: sk.bind_t[b], r: e, world: sk.bind_world[b], inv: sk.inv_bind[b] });
+      bones.push({ name: safe(bname(nm)), parent: sk.parents[b] < 0 ? 0 : base + sk.parents[b], t: sk.bind_t[b], r: e, world: sk.bind_world[b], inv: sk.inv_bind[b] });
     });
   }
   const nb = bones.length;
@@ -2651,7 +2657,7 @@ function brresModel(scene) {
   }
   const weighted = objects.some(o => o.single < 0);
   // ---- write MDL0
-  const w = new BEW(), mdl = 0, name = safe(scene.name);
+  const w = new BEW(), mdl = 0, name = safe(model === undefined ? scene.name : model);
   w.u32(0x4D444C30); w.u32(0); w.u32(9); w.s32(0);           // 'MDL0', size, version 9, brres offset (patched)
   const secAt = w.n; w.zero(11 * 4); w.name(mdl, name);
   // props
@@ -2868,9 +2874,15 @@ function brresModel(scene) {
 
 // CHR0 v4 (bone animation) per clip of the rig with the most clips; other rigs play their matching clip.
 // Rotation: Euler XYZ degrees as L4 (one float per frame, unwrapped); translation: I12 keys on every frame.
-function chr0Clips(scene, M) {
+// build() prefixes bone names with their model (PLAY_ODD_Bip01) so rigs can share one file; strip it
+function unprefixBone(meshes, nm) {
+  let best = '';
+  for (const x of meshes) if (nm.startsWith(x.name + '_') && x.name.length > best.length) best = x.name;
+  return best ? nm.slice(best.length + 1) : nm;
+}
+function chr0Clips(scene, M, model) {
   const { meshes } = build(scene), rigs = [], seen = new Set();
-  for (const x of meshes) if (x.skin && !seen.has(x.skin.rig)) { seen.add(x.skin.rig); rigs.push(x); }
+  for (const x of meshes) if (x.skin && !seen.has(x.skin.rig) && (model === undefined || x.name === model)) { seen.add(x.skin.rig); rigs.push(x); }
   if (!rigs.length) return [];
   const main = rigs.reduce((a, b) => (b.skin.clips.length > a.skin.clips.length ? b : a));
   const safe = s => String(s).replace(/[^\x20-\x7E]/g, '_');
@@ -2888,11 +2900,11 @@ function chr0Clips(scene, M) {
             R[k].push(v); T[k].push(L[3 + 4 * k]);
           }
         }
-        tracks.push({ name: safe(nm), R, T });
+        tracks.push({ name: safe(model === undefined ? nm : unprefixBone(meshes, nm)), R, T });
       });
     }
     const base = clip.name.replace(/\.A?N?I?$/i, '');   // drop what is left of '.ANI' after the game's 31-character cut
-    return { name: safe(base), frames: nf, loop: /_L$/.test(base), tracks };
+    return { name: safe(base), frames: nf, loop: /_L$/.test(base), tracks, rig: main.skin.rig, clip: clip.name };
   }).map(((used) => a => {
     // the game cuts clip names to 31 characters, so some repeat (..._BuriedCharg for _B and _E): number the repeats
     let n = a.name, k = 1; while (used.has(n)) n = a.name + '_' + (++k);
@@ -2931,23 +2943,51 @@ function writeChr0(out, at0, anim) {
 }
 
 async function brres(scene) {
-  const M = brresModel(scene), texList = M.texNames.map(tn => ({ name: tn, t: scene.textures[M.matList.find(m => m.tex === tn).texIndex] }));
-  const anims = chr0Clips(scene, M);
+  // one MDL0 per model (not merged): each with its own bones, materials and draw lists; textures once each;
+  // each skinned model's clips as CHR0 (models sharing a rig, like Odd and his wireframe copy, share them)
+  const names = [...new Set(build(scene).meshes.map(x => x.name))];
+  const models = names.map(n => brresModel(scene, n));
+  const texList = [], texSeen = new Set();
+  for (const M of models) for (const tn of M.texNames) if (!texSeen.has(tn)) {
+    texSeen.add(tn); texList.push({ name: tn, t: scene.textures[M.matList.find(m => m.tex === tn).texIndex] });
+  }
+  // CHR0s bind to bones by name, so a clip that another model already has with the same tracks (shared rig, or
+  // a copy such as the wireframe doubles) is written once; same name with different motion gets a number
+  const anims = [], used = new Set(), byName = new Map();
+  const same = (a, b) => a.frames === b.frames && a.tracks.length === b.tracks.length && a.tracks.every((t, j) => {
+    const u = b.tracks[j]; if (t.name !== u.name) return false;
+    for (let k = 0; k < 3; k++) for (let f = 0; f < t.R[k].length; f++)
+      if (Math.abs(t.R[k][f] - u.R[k][f]) > 0.01 || Math.abs(t.T[k][f] - u.T[k][f]) > 1e-4) return false;
+    return true;
+  });
+  names.forEach((n, i) => {
+    for (const a of chr0Clips(scene, models[i], n)) {
+      if ((byName.get(a.name) || []).some(b => same(a, b))) continue;
+      if (!byName.has(a.name)) byName.set(a.name, []); byName.get(a.name).push(a);
+      let nm = a.name, k = 1; while (used.has(nm)) nm = a.name + '_' + (++k);
+      used.add(nm); a.name = nm; anims.push(a);
+    }
+  });
   const out = new BEW();
-  out.u32(0x62726573); out.u16(0xFEFF); out.u16(0); out.u32(0); out.u16(0x10); out.u16(1 + 1 + texList.length + anims.length);
+  out.u32(0x62726573); out.u16(0xFEFF); out.u16(0); out.u32(0); out.u16(0x10); out.u16(1 + models.length + texList.length + anims.length);
   const root = out.n; out.u32(0x726F6F74); out.u32(0);
   const folders = ['3DModels(NW4R)', ...(texList.length ? ['Textures(NW4R)'] : []), ...(anims.length ? ['AnmChr(NW4R)'] : [])];
   const gRoot = writeDic(out, folders);
-  const gModels = writeDic(out, [M.name]); gRoot.set(0, gModels.at);
+  const modelNames = [], mUsed = new Set();
+  for (const M of models) { let nm = M.name, k = 1; while (mUsed.has(nm)) nm = M.name + '_' + (++k); mUsed.add(nm); modelNames.push(nm); }
+  const gModels = writeDic(out, modelNames); gRoot.set(0, gModels.at);
   let gTex = null; if (texList.length) { gTex = writeDic(out, texList.map(t => t.name)); gRoot.set(1, gTex.at); }
   let gChr = null; if (anims.length) { gChr = writeDic(out, anims.map(a => a.name)); gRoot.set(folders.length - 1, gChr.at); }
   out.put32(root + 4, out.n - root);
   out.align(0x20);
-  // MDL0: copy its bytes, rebase its name references
-  const mdlAt = out.n; gModels.set(0, mdlAt);
-  const mb = M.w.bytes(); out.room(mb.length); out.b.set(mb, out.n); out.n += mb.length;
-  out.puts32(mdlAt + 0x0C, -mdlAt);
-  for (const r of M.w.names) out.names.push({ at: r.at + mdlAt, base: r.base + mdlAt, str: r.str });
+  // MDL0s: copy their bytes, rebase their name references
+  models.forEach((M, i) => {
+    out.align(0x20);
+    const mdlAt = out.n; gModels.set(i, mdlAt);
+    const mb = M.w.bytes(); out.room(mb.length); out.b.set(mb, out.n); out.n += mb.length;
+    out.puts32(mdlAt + 0x0C, -mdlAt);
+    for (const r of M.w.names) out.names.push({ at: r.at + mdlAt, base: r.base + mdlAt, str: r.str });
+  });
   // TEX0 v1, RGBA8, one level
   texList.forEach(({ name, t }, i) => {
     out.align(0x20); const at = out.n; gTex.set(i, at);
