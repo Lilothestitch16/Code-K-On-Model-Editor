@@ -298,7 +298,10 @@ function activate(i) {
     materialSingle: L.markers ? null : L.fmdx ? (m => { const x = L.level.parsed.materials[m]; return !!(x && x.singleSided); }) : null,
     materialTexture: L.markers ? (() => null) : L.fmdx ? (m => { const x = L.level.parsed.materials[m]; return x && x.texture >= 0 ? x.texture : null; })
       : (m => { if (tin && tin.anims.length && m < tin.anims.length) m = tin.anims[m].index;   // mesh ids index the animation table
-          return tin && m < tin.materials.length && gfx && tin.materials[m].texture < gfx.textures.length ? tin.materials[m].texture : null; })
+          return tin && m < tin.materials.length && gfx && tin.materials[m].texture < gfx.textures.length ? tin.materials[m].texture : null; }),
+    // tin material flags; 0x10 = additive glow (shields, energy orb, wings, wireframe doubles, the character-level floor)
+    materialFlags: L.markers || L.fmdx || !tin ? (() => 0)
+      : (m => { if (tin.anims.length && m < tin.anims.length) m = tin.anims[m].index; return m < tin.materials.length ? tin.materials[m].flags || 0 : 0; })
   };
   buildTextures(); buildScene(); renderFiles(); renderObjects(); renderMaterials(); renderTextures(); inspectNone(); frameAll('char'); setupAnim();
   $('empty').hidden = !!L.level; $('exportBtn').disabled = !L.level; updUndo();
@@ -339,9 +342,13 @@ function softAlpha(t) {
 function makeMaterial(mid) {
   const sc = S.cur.scene, ti = sc.materialTexture(mid), tex = ti != null ? sc.textures[ti] : null, soft = !!tex && softAlpha(tex);
   const single = sc.materialSingle ? sc.materialSingle(mid) : false;   // outline hulls: only the rim behind the face shows
+  // glow materials (flag 0x10) add their colour: the game fades them with the vertex colour (black / alpha 0 at the
+  // rims), and they hide nothing behind them (Odd's shield lies under the glowing floor of his level)
+  const glow = !!(sc.materialFlags && sc.materialFlags(mid) & 0x10);
   return new THREE.MeshBasicMaterial({ map: $('tTex').checked && ti != null ? texCache[ti] : null, color: ti == null ? 0x9fb7c4 : 0xffffff,
     vertexColors: $('tCol').checked, wireframe: $('tWire').checked, side: single || $('tCull').checked ? THREE.FrontSide : THREE.DoubleSide,
-    transparent: soft && $('tTex').checked, depthWrite: !soft, alphaTest: soft ? 0 : 0.25 });
+    transparent: glow || (soft && $('tTex').checked), depthWrite: !soft && !glow, alphaTest: soft || glow ? 0 : 0.25,
+    blending: glow ? THREE.AdditiveBlending : THREE.NormalBlending });
 }
 
 // ------------------------------------------------------------ scene build
@@ -428,15 +435,16 @@ function renderMaterials() {
     return;
   }
   if (!tin) { $('matList').textContent = 'Load a tin file to see materials.'; return; }
+  const texLabel = t => { const x = S.cur.scene.textures[t]; return String(t).padStart(2, '0') + (x && x.name && !/^tex\d+$/.test(x.name) ? ' ' + esc(x.name) : ''); };
   const used = new Set(S.cur.scene.meshes.flatMap(m => m.T.map(t => tin.anims.length && t[3] < tin.anims.length ? tin.anims[t[3]].index : t[3])));
   $('matList').innerHTML = tin.materials.map((m, i) => `<label class="mat-row"><span>mat${String(i).padStart(2, '0')}${used.has(i) ? '' : ' (unused)'}</span>
-    <select data-m="${i}">${Array.from({ length: Math.max(n, m.texture + 1) }, (_, t) => `<option value="${t}" ${t === m.texture ? 'selected' : ''}>tex${String(t).padStart(2, '0')}</option>`).join('')}</select></label>`).join('');
+    <select data-m="${i}">${Array.from({ length: Math.max(n, m.texture + 1) }, (_, t) => `<option value="${t}" ${t === m.texture ? 'selected' : ''}>${texLabel(t)}</option>`).join('')}</select></label>`).join('');
 }
 $('matList').addEventListener('change', e => {
   const s = e.target.closest('select[data-m]'); if (!s) return;
   const m = S.cur.tin.parsed.materials[+s.dataset.m], before = m.texture;
   m.texture = +s.value; S.cur.tinDirty = true;
-  pushUndo({ type: 'mat', m, before, after: m.texture }); refreshMaterials(); msg(`mat${s.dataset.m} now uses tex${String(m.texture).padStart(2, '0')}.`);
+  pushUndo({ type: 'mat', m, before, after: m.texture }); refreshMaterials(); const tx = S.cur.scene.textures[m.texture]; msg(`mat${s.dataset.m} now uses ${tx && tx.name ? tx.name : 'tex' + String(m.texture).padStart(2, '0')}.`);
 });
 function renderTextures() {
   const ts = S.cur.scene.textures;
